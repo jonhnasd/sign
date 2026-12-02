@@ -34,5 +34,10 @@ Thumbs.db
 desktop.ini
 .DS_Store
 
+# ── Python 编译缓存 / 脚本本地缓存（不入库）──────────────
+__pycache__/
+*.pyc
+_qqkami_catalog.json
+
 # 地区区划树缓存（1.1MB，由 GetDivision 接口再生，不入库）
 _cn_divisions_cache.json

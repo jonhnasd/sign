@@ -91,8 +91,8 @@ python doctor.py --fix-env # 打印要设哪些环境变量
 
 | 闸 | 判据 | 绕过方式（仅限确有理由） |
 |---|---|---|
-| 利润率 | `price = round(cost/0.934, 2)`（6.6%） | 无。`NO_LOSS` 保护 |
-| SKU 成本 | 成本 >¥20 的档不上（=¥20 允许） | spec 里写 `sku_cost_max` |
+| 利润率 | 按进价分档（`alds_dict.PRICING.profit_tiers`，2026-11-25 起）：进价 ≤¥5 → `round(cost/0.934, 2)`（6.6%）；¥5–50 → `round(cost/0.90, 2)`（10%） | spec 显式 `profit` 可覆盖。`NO_LOSS` 保护 |
+| SKU 成本 | 成本 >¥50 的档不上（=¥50 允许；2026-11-25 由 ¥20 放宽） | spec 里写 `sku_cost_max` |
 | 售价上限 | 售价 >¥150 的档不上 | 无 |
 | 描述素材 | 未给 `--desc` 且详情 <60 字 → 中止 | `--allow-default-desc` |
 | 买家填写项 | 直充但推断不出填写项 → 中止 | `--recharge-types` |
@@ -106,10 +106,10 @@ python doctor.py --fix-env # 打印要设哪些环境变量
 
 ```bash
 # 业务回归（在 tools/ 下）
-python tests/run_golden.py        # 期望 65 通过 / 0 失败
+python tests/run_golden.py        # 期望 70 通过 / 0 失败
 python tests/mutate_check.py      # 期望 8 个变异 / 0 漏报
-python _test_alds_kit.py          # 期望 0 diffs
-python onepipe_guard.py --inspect --gid <商品ID>   # 期望 16 项全通过
+python _test_alds_kit.py          # 基线是 11-14 重构前的代码备份，仍按 6.6% 定价；11-25 改分档定价后固定有 3 处价格差异，其余必须 0 差异
+python onepipe_guard.py --inspect --gid <商品ID>   # 期望 20 项全通过
 
 # 知识库（任意目录）
 python C:/Users/Administrator/.workbuddy/tools/adb/check_vault.py     # 结构
@@ -161,9 +161,7 @@ python fastlane.py attach --gid <GID>                                           
 **`check --fix` 只自动修机械项**：① 商品在线、⑪ 擦亮/售完上架、⑤ 直充 attach、清单外的残留旧图。
 **不会替你动**：主图对不对（要看图）、描述写什么、SKU 改名（会重排 skuId）、换不换货源。
 
-**主图出图口径只认正文 [[身份与记忆/上品规则]]**（2026-11-19 已作废「本地合成当交付退路」）：必须用快跑大模型，首选 `gpt-image-2.6-flare`；`compose_main_image.py` / `_fastlane_bg.py` 只作草稿预演，**不得当成品交付**。遇 503 先 `list_kuaipao_models()` 换可用模型重试，仍失败停下报告用户。
-
-**易店侧复刻式主图（2026-11-25 实测）**：快跑直连 `gpt-image-2.6-flare` 可用，已出 2 张终版图 → [[项目-易店共享号与链接直充文案库]] §九。入口 `gen_replica_main_img.py`（必须带参考图，不回退纯文生图）；七段骨架白名单冲突用一次性补丁 `_gen_out/_patch_prompt.py` 追加「最终裁决」段覆盖。
+**主图出图走本地分层合成**（`compose_main_image.py` + `_fastlane_bg.py`，需 Pillow，`fastlane.py` 自动切 DSH 解释器）。生图 API `gpt-image-2.6` / `nano-banana-2-1k` 2026-11-17 起持续 503（分组无可用通道），**不要再试生图 API**，直接用本地合成。
 
 ---
 

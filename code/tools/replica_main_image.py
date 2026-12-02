@@ -35,6 +35,8 @@ import os
 import re
 import shutil
 import ssl
+
+import alds_dict as D
 import sys
 import tempfile
 import urllib.request
@@ -51,7 +53,7 @@ ASSETS_DIR = Path((_CFG.assets_dir if _CFG else None) or
 LIST_JSON = ASSETS_DIR / "货源商品清单.json"
 DETAIL_JSON = ASSETS_DIR / "货源素材_详情.json"
 
-ACCT_SOURCE = {95425: "志远", 99569: "思券", 96810: "商战"}
+ACCT_SOURCE = {D.ACCT_ZY: "志远", D.ACCT_SQ: "思券", D.ACCT_SZ: "商战"}
 
 # ---------------------------------------------------------------- 买家填写字段解析
 # 🔴 2026-11-14（优酷 165 事故）：popup_fields[0].title 常是**通用参数名**（充值账号/充值链接/
@@ -562,7 +564,23 @@ def select_sku_display(item_skus, mode="highest"):
             if month_scores:
                 month_rows.append((max(month_scores), row))
         if not month_rows:
-            raise SkuDisplayError("目标商品没有可识别的月档 SKU")
+            # 🔴 2026-11-25 修：spec 预判 highest_month 基于**全档**（含月档），但成本闸/
+            #    余额门槛会把月档剔除，实际 SKU 无月档 → 硬失败会中止整条 SKU 上架
+            #    （实测 11647：全档含月档、2档可用全是 day 档 → SkuDisplayError 中止）。
+            #    回落 all 全档并列（与既有「无月档→all」口径一致），不误导买家。
+            print("  [主图/标题] highest_month 无月档 SKU（月档可能被成本闸/门槛剔除）→ 回落 all 全档并列")
+            labels = []
+            for row in rows:
+                for label in row["labels"]:
+                    if label not in labels:
+                        labels.append(label)
+            return {
+                "mode": "all",
+                "labels": labels,
+                "displayed_skus": rows,
+                "selection_evidence": "highest_month 无月档回落 all（月档被成本闸/门槛剔除）",
+                "reminder": "⚠️ 已选择主图展示目标商品全部 SKU 档位，请确认画面空间与每档文字均可读。",
+            }
         best_score = max(score for score, _row in month_rows)
         best_rows = [row for score, row in month_rows if score == best_score]
         if len(best_rows) != 1:
@@ -835,6 +853,11 @@ def mark_verified(gid, note=""):
         raise RuntimeError("商品 %s 的主图未记录为已上传线上，不能标注为已核验" % gid)
     if rec.get("mode") != VALID_MODE:
         raise RuntimeError("商品 %s 的主图 mode=%s，不是复刻式" % (gid, rec.get("mode")))
+    # 🔴 2026-11-19 最高铁律：所有主图必须快跑大模型生成，本地合成禁交付、禁盖章
+    if str(rec.get("gen_engine") or "").strip().lower() == "local_compose":
+        raise RuntimeError(
+            "商品 %s 的主图 gen_engine=local_compose（本地合成），按 11-19 铁律禁止盖章交付。"
+            "请用快跑大模型重做：create_from_pno.py --go（不带 --noimg）或 replica_main_image.py 复刻式生图" % gid)
     return write_manifest(gid, whitelist_verified=True,
                           verified_note=str(note or "").strip() or "逐字核验通过",
                           verified_at=_now())
@@ -883,6 +906,13 @@ def main_image_problem(gid, main_url):
     mode = rec.get("mode")
     if mode not in ALLOWED_MODES:
         return False, "非复刻式（mode=%s）" % mode
+    # 🔴 2026-11-19 最高铁律：本地合成主图（compose_main_image.py / fastlane prep）
+    # 只能当草稿预览，禁止作为交付主图。manifest 里一旦标记 gen_engine=local_compose 即判红。
+    # 历史老图没有该字段 → 走原判据不误伤；新图由 ship 闸强制打标。
+    if str(rec.get("gen_engine") or "").strip().lower() == "local_compose":
+        return False, (
+            "主图为本地合成（gen_engine=local_compose），按 11-19 铁律禁止交付："
+            "必须用快跑大模型生成。重做：create_from_pno.py --go（不带 --noimg）")
     if mode == SELF_MODE:
         # 「按阿奇索 ID 上 SKU」流程不生成主图（图由用户/历史自备）：
         # 不能因为它没走复刻式就一律判红，也不能白放过——必须留下逐字 OCR 全文并过禁词闸。
@@ -1004,7 +1034,7 @@ def main():
     ap.add_argument("--note", default="", help="核验说明")
     ap.add_argument("--pno", default="1425")
     ap.add_argument("--source", default="")
-    ap.add_argument("--acct", default="95425")
+    ap.add_argument("--acct", default=str(D.ACCT_ZY))
     ap.add_argument("--sku", default="")
     ap.add_argument("--name", default="")
     ap.add_argument("--title", default="")

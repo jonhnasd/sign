@@ -57,10 +57,13 @@ def tier_val(title):
 def family_stem(title):
     """产品线前缀 = 标题里「档位标记」之前的稳定部分。
 
-    🔴 2026-11-13 修：旧实现用 re.split(r'\\d')[0]，遇到「『月卡』…限价25.8」
-       会把价格截进前缀 → 同产品线其他档位匹配不上。现同时看『』与第一个数字，取更早者。
+    🔴 2026-11-15 修：先剥「限价X」标记，并把纯中文档位（周卡/月卡等 TIER_PURE）
+       也作切点。旧实现只切『』/第一个数字，遇到「…周卡-限价9.9」会把限价里的
+       数字当档位起点、前缀截成「…周卡-限价」→ 同产品线其他档位匹配不上。
+       （2026-11-13 曾修：『』与第一个数字取更早者，但没处理限价与纯中文档位。）
     """
     t = str(title)
+    t = re.sub(r'限价\s*[\d.]+\s*元?', '', t)   # 先剥「限价9.9」「限价25.8元」这类价格标记
     cut = len(t)
     i = t.find('『')
     if i >= 0:
@@ -68,7 +71,10 @@ def family_stem(title):
     m = re.search(r'\d', t)
     if m:
         cut = min(cut, m.start())
-    return t[:cut]
+    m2 = re.search(TIER_PURE, t)               # 纯中文档位（周卡/月卡/年卡…）也作档位起点
+    if m2:
+        cut = min(cut, m2.start())
+    return t[:cut].rstrip(' -、,，|')
 
 
 def product_family(prod, all_products, target_pno=None):
@@ -88,12 +94,35 @@ def product_family(prod, all_products, target_pno=None):
 
 
 def find_product(acct, pno, keyword=''):
-    """全量翻页找 pno（get_supplier_products 已内建翻页）；返回该货源商品记录。"""
-    lst = A.get_supplier_products(acct, keyword) if keyword else A.get_supplier_products(acct)
+    """定位 pno 并返回同产品线全档目录。
+
+    🔴 2026-11-25 修：无关键词全量翻页**不可靠**——服务端把 pageSize 压成固定 20，
+       志远 95425 全量只翻到 4000 条（200 页 × 20 恰好撞 idx>200 兜底），漏掉 11647；
+       而 keyword='11647' 单页定位能命中。故改为：
+         ① keyword 空 → 先 keyword=str(pno) 定位 prod（O(1)），再用 family_stem 前缀
+            keyword 拉同产品线全档（服务端模糊匹配翻页到空页，可靠）；
+         ② keyword 非空 → 原逻辑（keyword 分页）。
+    """
+    if keyword:
+        lst = A.get_supplier_products(acct, keyword)
+        hit = [x for x in lst if str(x.get('productNo')) == str(pno)]
+        if not hit:
+            raise RuntimeError('在账号 %s 的货源目录里找不到 pno=%s（共 %d 条）' % (acct, pno, len(lst)))
+        return hit[0], lst
+    # keyword 空：先定位，再按产品线前缀拉全档
+    lst = A.get_supplier_products(acct, keyword=str(pno))
     hit = [x for x in lst if str(x.get('productNo')) == str(pno)]
     if not hit:
-        raise RuntimeError('在账号 %s 的货源目录里找不到 pno=%s（共 %d 条）' % (acct, pno, len(lst)))
-    return hit[0], lst
+        raise RuntimeError('在账号 %s 的货源目录里找不到 pno=%s' % (acct, pno))
+    prod = hit[0]
+    stem = family_stem(prod.get('productTitle', ''))
+    if stem:
+        # 宽松搜索词：剥【】与「官方直充/CDK」标记，避免服务端对特殊字符不匹配；
+        # product_family 后续仍用 startswith(stem) 精确过滤，剔除跨前缀商品。
+        kw = re.sub(r'[【】]', '', stem)
+        kw = kw.replace('官方直充', '').replace('官方CDK', '').strip() or stem
+        return prod, A.get_supplier_products(acct, keyword=kw)
+    return prod, lst
 
 
 def skus_from_family(family, target_pno=None, with_cost=True):

@@ -26,6 +26,8 @@ import json
 import os
 import sys
 import time
+
+import alds_dict as D
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -55,7 +57,7 @@ FORM = {
 
 # 接口网址（只记路径与用途，凭据一律不写进笔记/交付物）
 ENDPOINTS = [
-    {"source": "志远", "acct": 95425, "host": "https://zy.kkam.cn",
+    {"source": "志远", "acct": D.ACCT_ZY, "host": "https://zy.kkam.cn",
      "proto": "v3 / POST JSON / 头 X-APP-ID, X-Version, X-Timestamp, X-Signature",
      "sign": "md5(app_id + secret + version + ts + body_json)",
      "endpoints": [
@@ -66,7 +68,7 @@ ENDPOINTS = [
          {"name": "账户余额", "url": "/api/v3/user/getAccount", "body": "{}", "note": "易变字段，按需现取"},
      ],
      "form_field": "goodsType：1=卡密 / 3=直充"},
-    {"source": "商战", "acct": 96810, "host": "https://www.qqkami.com",
+    {"source": "商战", "acct": D.ACCT_SZ, "host": "https://www.qqkami.com",
      "proto": "开放 API / POST 表单 / customerid + sign / 证书链需 CERT_NONE",
      "sign": "表单字段 sign（接口秘钥）",
      "endpoints": [
@@ -80,7 +82,7 @@ ENDPOINTS = [
           "note": "易变字段，按需现取"},
      ],
      "form_field": "type：1=卡密 / 2=直充"},
-    {"source": "思券", "acct": 99569, "host": "http://88.sqqy88.cn",
+    {"source": "思券", "acct": D.ACCT_SQ, "host": "http://88.sqqy88.cn",
      "proto": "CRMEB H5 (/front/diy/*) + uni-app (/uni/*) 双前端，各自独立签名",
      "sign": 'H5: md5(md5(md5("front"+KEY)+ts))+ts ; uni: md5(md5(md5("h5"+KEY)+ts))+ts',
      "endpoints": [
@@ -115,7 +117,7 @@ def fetch_zhiyuan():
             form = FORM["志远"].get(int(g.get("goodsType") or 0))
             if not form:
                 continue
-            out.append({"source": "志远", "acct": 95425, "pno": str(g.get("goodsId")),
+            out.append({"source": "志远", "acct": D.ACCT_ZY, "pno": str(g.get("goodsId")),
                         "name": g.get("name") or "", "form": form,
                         "img": g.get("imgUrl") or ""})
         if page % 20 == 0:
@@ -135,7 +137,7 @@ def fetch_shangzhan():
         img = g.get("img") or ""
         if img.startswith("//"):
             img = "https:" + img
-        out.append({"source": "商战", "acct": 96810, "pno": str(g.get("id")),
+        out.append({"source": "商战", "acct": D.ACCT_SZ, "pno": str(g.get("id")),
                     "name": g.get("name") or "", "form": form, "img": img})
     return out
 
@@ -151,7 +153,7 @@ def fetch_siquan():
         form = FORM["思券"].get(int(g.get("goods_type") or 0))
         if not form:
             continue
-        out.append({"source": "思券", "acct": 99569, "pno": str(g.get("id")),
+        out.append({"source": "思券", "acct": D.ACCT_SQ, "pno": str(g.get("id")),
                     "name": g.get("goods_name") or "", "form": form,
                     "img": g.get("goods_img") or ""})
     return out
@@ -170,7 +172,7 @@ def load_siquan_full(path=None):
         form = FORM["思券"].get(int(g.get("goods_type") or 0))
         if not form:
             continue
-        out.append({"source": "思券", "acct": 99569, "pno": str(g.get("id")),
+        out.append({"source": "思券", "acct": D.ACCT_SQ, "pno": str(g.get("id")),
                     "name": g.get("goods_name") or "", "form": form,
                     "img": g.get("goods_img") or "",
                     "_origin": "阿奇索侧全量快照"})

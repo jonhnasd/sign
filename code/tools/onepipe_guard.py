@@ -31,6 +31,7 @@ import json
 import os
 import re
 import sys
+import time
 
 # 模块级 UTF-8 重定向：被测试 import 时 stdout 可能已被替换成 StringIO（mutate_check 会这么做），
 # 那种对象没有 reconfigure → 直接 AttributeError 会让「未变异基线」也失败，误判成漏报。
@@ -97,9 +98,13 @@ def _polish_state(gid):
     """读线上 autoPolish / soldAutoPublish（StateGoodsSetting 落在 SearchGoodsList 的 setting 里）。
 
     返回 (autoPolish, soldAutoPublish)，读不到返回 (None, None) —— 调用方按「无法核实」判红前一档处理。
+
+    🔴 2026-11-18 修：旧实现用**空关键词**只拉第一页（limit=100），商品一多（>100 或
+       搜索索引没收录该商品）就翻不到 → 读成 None → 误判红。实测海豚 1101964336634
+       擦亮明明开好了，空关键词搜不到它、按 gid 精确搜才能命中。改为**先按 gid 精确搜**，
+       命中即返回；未命中再退回空关键词翻页兜底。
     """
-    try:
-        r = _A().search_goods("", 1, 100) or {}
+    def _dig(r):
         d = (r.get("data") or {})
         d = d.get("data") or d
         items = d.get("items") or d.get("list") or []
@@ -107,6 +112,17 @@ def _polish_state(gid):
             if str(x.get("goodsId")) == str(gid):
                 s = x.get("setting") or {}
                 return s.get("autoPolish"), s.get("soldAutoPublish")
+        return None, None
+    try:
+        # ① 按 gid 精确搜（最可靠，不受分页/索引收录影响）
+        ap, sa = _dig(_A().search_goods(str(gid), 1, 50) or {})
+        if ap is not None or sa is not None:
+            return ap, sa
+        # ② 兜底：空关键词翻前两页
+        for page in (1, 2):
+            ap, sa = _dig(_A().search_goods("", page, 100) or {})
+            if ap is not None or sa is not None:
+                return ap, sa
     except Exception:
         pass
     return None, None
@@ -294,6 +310,7 @@ def preflight(spec, item, acct, kind, mode="--dry"):
         _SRC = None
         fatal.append("代充闸不可用（无法导入 sourcing：%s）—— 安全闸失效时禁止上架，请修好再跑。" % str(_e)[:80])
     if _SRC is not None:
+        import alds_dict as _D      # 2026-11-18：提到循环外，重试逻辑复用同一实例
         _dc = []
         for pno in spec_pnos(spec):
             a = acct
@@ -301,18 +318,29 @@ def preflight(spec, item, acct, kind, mode="--dry"):
                 if str(_s.get("pno")) == str(pno) and _s.get("acct"):
                     a = _s.get("acct")
             _t = ""
-            try:
-                import alds_dict as _D
-                _t = (_D.detail(pno, a) or {}).get("name") or ""
-            except Exception:
-                _t = ""
+            # 🔴 2026-11-18 修：detail() 会**间歇性返回空**（货源接口限流/超时），
+            #    旧实现一次取空就判 fatal，导致正常货源被误拦
+            #    （实测 pno=14420 单测有标题、循环里取到空，一次误拦整单）。
+            #    改为重试 3 次 + 短暂退避；仍空才拦，并把「疑似取数失败」写进原因。
+            _err = ""
+            for _attempt in range(3):
+                try:
+                    _t = (_D.detail(pno, a) or {}).get("name") or ""
+                except Exception as _e:
+                    _err = "%s: %s" % (type(_e).__name__, str(_e)[:60])
+                    _t = ""
+                if _t:
+                    break
+                if _attempt < 2:
+                    time.sleep(1.5 * (_attempt + 1))
             bad, word = _SRC.is_daichong({"productTitle": _t})
             if bad:
                 _dc.append("pno=%s「%s」含「%s」" % (pno, str(_t)[:28], word))
             elif not _t:
-                # 拿不到标题就无法证明不是代充 → 不放行（安全闸默认拒绝）
-                fatal.append("代充闸：pno=%s（acct=%s）取不到货源标题，无法证明非代充 → 拒绝上架。"
-                             "请检查货源目录后重跑。" % (pno, a))
+                # 重试 3 次仍拿不到标题 → 无法证明不是代充，不放行（安全闸默认拒绝）
+                fatal.append(
+                    "代充闸：pno=%s（acct=%s）连试 3 次取不到货源标题，无法证明非代充 → 拒绝上架。%s"
+                    "请检查货源目录/网络后重跑。" % (pno, a, ("错误：" + _err + "；") if _err else ""))
         if _dc:
             fatal.append("代充货源禁止上架（2026-11-15 用户定「永远不上代充」）："
                          + "；".join(_dc) + "。请换官方直充或卡密货源。")
@@ -341,6 +369,16 @@ def preflight(spec, item, acct, kind, mode="--dry"):
             "文案缺失：线上描述仅 %d 字%s，且 spec 未写 title/desc —— ⑪ phase_copy 会静默跳过，"
             "跑完仍是平台默认句。请先用模板补齐 title/desc（文案缺失不要求用户提供）。"
             % (len(desc), "（平台默认句）" if any(x in desc for x in DEFAULT_SENTENCES) else ""))
+
+    # 🔴 发布闸·desc 三段标准条款（2026-11-25 用户定「每个商品 desc 一律文案库样式」）：
+    #    fatal 硬检查——desc 缺【下单须知】/【防骗提醒】/【售后说明】任一 → SystemExit 中止（不静默）。
+    #    判据正文唯一在经验-踩坑手册 §Z⑤；堵住「手写缺三段 → ⑦ 只报告行不中止」的静默漏。
+    _desc_clauses = ("【下单须知】", "【防骗提醒】", "【售后说明】")
+    if desc and any(c not in desc for c in _desc_clauses):
+        fatal.append(
+            "描述缺三段标准条款：desc（%d 字）未含【下单须知】/【防骗提醒】/【售后说明】全部——"
+            "不符合文案库样式（判据见经验-踩坑手册 §Z⑤）。请用 deploy._copy_desc() 生成或补全三段后重跑。"
+            % len(desc))
 
     title = str(item.get("title") or "")
     for w in BANNED_COPY:
@@ -395,10 +433,14 @@ FOREIGN_HINTS = ("美团外卖", "知乎盐选", "剪映", "哈啰", "喜马拉�
 RESIDUE_IMG_HINTS = ("O1CN01qp2bsQuflMG",)   # 已知模板残留图（知乎盐选模板 1100813876979）
 
 
-def postcheck(gid, spec=None, kind=None, verbose=True):
-    """回读线上逐项打勾。返回 (rows, missing)。不写任何数据。"""
+def postcheck(gid, spec=None, kind=None, verbose=True, item=None):
+    """回读线上逐项打勾。返回 (rows, missing)。不写任何数据。
+
+    item: 可选，调用方（如 inspect_all）已 get_item 过时直接复用，避免重复请求。
+          默认 None 时行为完全不变（自行读取）。2026-11-18 流程提速。
+    """
     A = _A()
-    it = item_of(gid, A)
+    it = item if item is not None else item_of(gid, A)
     skus = it.get("itemSkuList") or []
     desc = str(it.get("desc") or "")
     title = str(it.get("title") or "")
@@ -501,10 +543,35 @@ def postcheck(gid, spec=None, kind=None, verbose=True):
                  "泄漏=" + "、".join(copy_leaks[:8]) if copy_leaks else "干净"))
 
     # ⑨ 主图（本轮新增的关键项）
+    # 🔴 2026-11-19 补图片数量硬闸（11-17 铁律「商品只能留 1 张主图」）：
+    #    旧 ⑨ 只查 imgs[0] 是否原图，换图后「新主图+旧参考图」两张时仍全绿——规则正文
+    #    白纸黑字承认「清单查不出来」，一直是纯靠人记得的手工删图。这里把它机器化。
+    #    豁免：历史商品（MAIN_IMAGE_LEGACY 或走不到复刻 manifest）只提醒不判红，避免存量误伤；
+    #    走过复刻式（有 manifest）的新商品必须恰好 1 张，否则判红=旧图未删。
     raw = bool(imgs) and is_raw_main_image(imgs[0])
-    rows.append(("⑨ 主图已重制", bool(imgs) and not raw,
-                 "%s" % ("同步原图（未重制）" if raw else
-                         ("自制CDN图" if imgs else "无主图"))))
+    _has_manifest = False
+    try:
+        _R9 = _R()
+        if _R9 is not None:
+            _rec9 = _R9.read_manifest(str(gid)) or {}
+            _has_manifest = bool(_rec9.get("uploaded") and _rec9.get("main_img_url"))
+    except Exception:
+        pass
+    _legacy9 = str(gid) in MAIN_IMAGE_LEGACY
+    _cnt_ok9 = len(imgs) == 1
+    _enforce9 = _has_manifest and not _legacy9   # 只对「走过复刻式的新商品」强制
+    if _cnt_ok9:
+        _cnt_note9 = "1 张"
+    elif not imgs:
+        _cnt_note9 = "无主图"
+    elif _enforce9:
+        _cnt_note9 = "❌ %d 张（应为 1 张，旧参考图未删；用 strip_template_images 清到 1 张）" % len(imgs)
+    else:
+        _cnt_note9 = "%d 张（历史商品，提醒清理到 1 张）" % len(imgs)
+    _img_ok9 = bool(imgs) and not raw and (_cnt_ok9 or not _enforce9)
+    rows.append(("⑨ 主图已重制", _img_ok9,
+                 "%s / 图片数=%s" % ("同步原图（未重制）" if raw else ("自制CDN图" if imgs else "无主图"),
+                                     _cnt_note9)))
 
     # ⑨b 主图方案合规（2026-11-14 加）：有张自制图不算过，必须可追溯到复刻式 + 参考图 + 逐字核验
     #    + 图上填写项与货源要求一致（spec 传入，ID 链路自备主图也受这条约束）
@@ -755,7 +822,8 @@ def inspect_all(gid=None):
             print("❌ 商品 %s 不存在或无权限（检查 ID 是否写错）" % g)
             bad_ids.append(g)
             continue
-        rows, missing = postcheck(g, verbose=True)
+        # 复用上面已读的 it，避免 postcheck 内部再 get_item 一次（2026-11-18 提速）
+        rows, missing = postcheck(g, verbose=True, item=it)
         total[g] = missing
 
     print("\n=== 汇总 ===")

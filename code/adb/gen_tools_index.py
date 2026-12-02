@@ -11,7 +11,14 @@ TOOLS = r"C:\Users\Administrator\WorkBuddy\2026-09-22-11-37-41"
 # 🔴 2026-11-15：知识库自身的检查/生成器在 `.workbuddy/tools/adb`，原先不在扫描范围，
 #    导致 `check_vault.py` / `check_doc_code.py` / 本脚本自己都查不到 —— 「索引里没有，
 #    新对话就发现不了」，正是索引存在的意义。现在两个根都扫。
-ROOTS = [TOOLS, r"C:\Users\Administrator\.workbuddy\tools\adb"]
+# 🔴 2026-12-01：学校/班务类工具放 `.workbuddy/tools/school`（如 `gen_duty_roster.py`），
+#    同样不在扫描范围里，已被 `check_vault.py`【14】判为「索引查不到」。并入扫描根。
+# 🔴 每新增一个 `.workbuddy/tools/<子目录>`，必须**同时**改本文件的 ROOTS 与
+#    `check_vault.py` 的 SCRIPTS_ROOTS —— 两处不同源就会出现「索引有、磁盘无」或反向漏登记。
+ROOTS = [TOOLS,
+         r"C:\Users\Administrator\.workbuddy\tools\adb",
+         r"C:\Users\Administrator\.workbuddy\tools\school",
+         r"C:\Users\Administrator\.workbuddy\tools\office"]
 # 🔴 2026-11-15：原 TOOLS 只指到 `edge-bridge`，但历史脚本有一批散在任务目录根
 #    （如 `pipeline_rest_jiuxiu.py`、`dump_alds_raw.py`）和 `qcqcq/`、`sku/`、`cdp/`，
 #    只扫 edge-bridge 会让这些真实存在的脚本在索引里查不到、看起来"失效"。
@@ -139,7 +146,7 @@ def main():
     L.append("# 📇 脚本索引")
     L.append("")
     L.append(f"> **自动生成，手改无效**（`tools/adb/gen_tools_index.py`），共 **{len(items)}** 个脚本。")
-    L.append(f"> 目录：`{TOOLS}` + `C:/Users/Administrator/.workbuddy/tools/adb`（知识库检查器）")
+    L.append(f"> 目录：`{TOOLS}` + `C:/Users/Administrator/.workbuddy/tools/adb`（知识库检查器）+ `C:/Users/Administrator/.workbuddy/tools/school`（学校/班务）")
     L.append("> 重新生成：`python C:/Users/Administrator/.workbuddy/tools/adb/gen_tools_index.py`")
     L.append(f"> **本次清理**：失效条目 {len(removed)} 个（原表有、磁盘已无）· "
              f"跳过 `_bak_*` 备份 {skipped_bak} 个 · 同名合并 {merged} 份")

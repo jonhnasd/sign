@@ -42,6 +42,7 @@ SENSITIVE = [
 BENIGN = [
     "http_proxy 127.0.0.1:8080",   # mitmproxy 本地代理示例
     "127.0.0.1:52510",
+    "api_key.txt",   # 密钥「文件名」（已 gitignore），不是密钥值；真值走 secret_scan.py 的 10 条规则
 ]
 
 
@@ -144,11 +145,6 @@ def main():
     for p in glob.glob(os.path.join(VAULT, "*.md")) + glob.glob(os.path.join(VAULT, "*", "*.md")):
         s = read(p)
         base = os.path.basename(p)
-        # 🔴 2026-11-25：自动生成的「最近变更.md」把 .py/.json/.txt 等**非笔记文件**也写成
-        #    [[双链]]（gen-changelog.sh 的「按文件统计」表），这些永远不可能是笔记 →
-        #    判成断链是误报。与 frontmatter 检查同理由（line 215）跳过。
-        if base == "最近变更.md":
-            continue
         for m in re.findall(r"\[\[([^\]|]+)", s):
             t = m.strip()
             if not t or t.startswith("http") or t == "创建链接":
@@ -543,7 +539,11 @@ def main():
     #    磁盘上已无」的条目不报错。这里单独给它一道校验：条目必须在生成器的扫描根下真实存在。
     print("\n【14】脚本索引一致性（自动生成文件不再豁免）")
     SCRIPTS_ROOTS = [r"C:\Users\Administrator\WorkBuddy\2026-09-22-11-37-41",
-                     r"C:\Users\Administrator\.workbuddy\tools\adb"]
+                     r"C:\Users\Administrator\.workbuddy\tools\adb",
+                     # 🔴 2026-12-01：与 gen_tools_index.py 的 ROOTS 必须同源，
+                     #    漏一个根就会把真实存在的脚本判成「索引有、磁盘无」。
+                     r"C:\Users\Administrator\.workbuddy\tools\school",
+                     r"C:\Users\Administrator\.workbuddy\tools\office"]
     SCRIPTS_SKIP = re.compile(r"node_modules|__pycache__|[\\/]_bak[^\\/]*[\\/]"
                               r"|backups_over1000|[\\/]\.git[\\/]")
     idx_path = os.path.join(VAULT, "脚本索引.md")

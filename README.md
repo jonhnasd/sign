@@ -1,6 +1,6 @@
 ---
 created: 2026-11-05
-updated: 2026-11-05
+updated: 2026-12-02
 tags: [索引, 架构说明]
 type: 索引
 status: active
@@ -59,7 +59,11 @@ review_by: 2027-02-14
 | `.sops.yaml` | SOPS 配置（age 公钥，公钥非敏感） | — |
 | `.gitattributes` | 标记 SOPS 文件（diff 不误判二进制） | — |
 | `最近变更.md` | **自动生成**的变更历史视图（git log 驱动） | — |
-| `.gitignore` | 排除 age 私钥、明文源文件、本地缓存 | — |
+| `.gitignore` | 排除 age 私钥、明文源文件、本地缓存、Python 编译缓存 | — |
+| `code/` | 核心代码镜像，收录范围见 `code/README.md`；**换机器前先核对它与真实 `tools/` 是否一致** | — |
+| `规则-知识库元约束.md` | 管规则的规则：单一正文 / 状态四维 / 裁决顺序 + 机器可读规则登记表 | — |
+| `操作层规范.md` / `规范-Office文档排版.md` | 写笔记的规范 / Office 文档排版参数 | — |
+| `货源素材/` | 三家货源固定素材快照 + `AI速查表.md` | — |
 
 ---
 
@@ -71,6 +75,8 @@ review_by: 2027-02-14
 | `SOUL.md` | 助手人格设定 | 同上 |
 | `IDENTITY.md` | 助手身份记录 | 同上 |
 | `USER.md` | 用户档案 | 同上 |
+| `上品规则.md` | **运营铁律 / 选源与定价规则正文**（规则登记表里多数规则的唯一正文） | 同上 |
+| `环境与历史.md` / `同步与安全.md` | 环境变更史 / 同步与凭据安全约定 | 同上 |
 
 ### 同步机制：**库 → 本地（单向）**
 
@@ -182,6 +188,9 @@ bash C:/Users/Administrator/.workbuddy/tools/crypto/publish.sh <仓库名> --che
 
 ---
 
+## 六、写完必跑检查
+
+### 结构检查 `check_vault.py`
 
 ```bash
 "C:/Users/Administrator/.workbuddy/binaries/python/envs/default/Scripts/python.exe" \
@@ -189,7 +198,15 @@ bash C:/Users/Administrator/.workbuddy/tools/crypto/publish.sh <仓库名> --che
 ```
 
 检查范围以当前检查器输出为准，包含：索引覆盖、双链断链、敏感凭据、daily log 超 30 天未蒸馏、legacy 口径提示、frontmatter、口径交叉引用、操作层完整性、脚本有效性、自动生成索引新鲜度及结构完整性。退出码 `0` 表示检查器所覆盖项目通过；不代表 Git 同步边界、外部路径有效性、双数据文件一致性或流程实际可执行性均已验证。
-退出码 `0` = 全通过。
+
+### 文档↔代码一致性 `check_doc_code.py`
+
+```bash
+"C:/Users/Administrator/.workbuddy/binaries/python/envs/default/Scripts/python.exe" \
+  "C:/Users/Administrator/.workbuddy/tools/adb/check_doc_code.py"
+```
+
+核对函数签名 / CLI 参数 / 模块归属 / 阶段清单。两个都过才算通过：结构检查抓不到「文档写的签名 ≠ 代码实际」这类漂移。
 
 ### 重新生成「最近变更.md」
 
@@ -199,15 +216,14 @@ bash C:/Users/Administrator/.workbuddy/tools/crypto/gen-changelog.sh [天数]   
 
 ### 统一 frontmatter
 
-## 六、写完必跑检查
-
 ```bash
 "C:/Users/Administrator/.workbuddy/binaries/python/envs/default/Scripts/python.exe" \
   "C:/Users/Administrator/.workbuddy/tools/adb/fix_frontmatter.py"
 ```
 
-字段：`created / updated / tags / type / status`
-`status` 语义：**active** 现行可照做 · **legacy** 历史留档（别照做业务决策）· **draft** 草稿 · **ref** 索引规则类
+字段（8 个）：`created / updated / tags / type / status / execution / verified_at / review_by`
+`status` 语义：**active** 现行可照做 · **legacy** 历史留档（别照做业务决策）· **draft** 草稿
+`execution` 语义见 [[规则-知识库元约束]] M4：`write_verified` / `read_only` / `blocked` / `unspecified`
 
 ---
 

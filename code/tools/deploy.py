@@ -34,8 +34,8 @@ spec.json:
   "additional": "……使用说明……",    # kaomi 必填；详情是文字/图片会被自动前置（图片需先 OCR 见 detail_ocr/）
   "detail_text": false,           # 可选：关掉「上游详情 → 使用说明」自动提取
   "allow_no_detail_text": true,   # 可选：详情是图片且未识别时也放行（默认会 --go 中止）
-  "acct": 95425,                  # 缺省 = 志远（最便宜，默认源）
-  "profit": 0.066,                # 缺省 0.066（售价=进价/0.934）—— 2026-11-09 用户定 6.6%
+  "acct": D.DEFAULT_ACCT,         # 缺省 = 志远（最便宜，默认源；账号 ID 唯一源 = alds_dict.SUPPLIERS）
+  "profit": 0.066,                # 显式利润率；**不写则按进价分档**（2026-11-25 用户定：≤5元→6.6%，5-50元→10%）—— 售价=进价/(1-利润率)
   "stock": 9999,                  # 缺省 9999，所有档统一（首单档已取消）
   # ⑫ 自动改价（默认开启，无需配置）：
   #   "autoprice": false,                     # 整个宝贝不开（倍拍类/成本口径不符时必须写）
@@ -67,6 +67,16 @@ import alds_dict as D
 
 TS = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
+# 🔴 2026-11-18 流程提速：写入后等后端同步的 sleep 统一走 _wait，按此倍率缩放。
+#    原值散落 12 处共约 20s/件；缩到 0.5 后约 10s。倍数可一行调回 1.0 恢复原行为。
+#    ⚠️ 只缩放「写入后等同步再回读」的 sleep，不碰轮询重试里的等待（如 ⑫ 成本未同步齐）。
+WAIT_SCALE = 0.5
+
+
+def _wait(seconds):
+    """等后端同步（按 WAIT_SCALE 缩放）。改 WAIT_SCALE=1.0 即恢复原始等待。"""
+    time.sleep(seconds * WAIT_SCALE)
+
 # 🔴 2026-11-09 用户定：以后的 SKU 去掉「亏本」这个选项 —— 任何档售价不得低于进价。
 NO_LOSS = True       # 硬闸：resolve_skus 末尾校验 price >= cost，违反即中止（不静默抬价）
 FIRST_DEFAULT = False  # 不再自动追加「首单引流款」（原为 True，2026-10-12 旧规则已废）
@@ -84,15 +94,16 @@ TITLE_MAX_BYTES = 90  # 闲鱼标题上限 90「字节」——实测中文=3、
                       # （2026-10-16 实锤：91.5 被拒「title字节长度超过限制」）
 
 # 自动改价（⑫）—— 2026-11-02 用户定：一条龙默认包含
-# 🔴 2026-11-09 用户定：默认利润率统一 6.6%（原 3.5%~4.5% 薄利）
-AUTO_MIN = 6.6        # 销售利润率下限（%）
-AUTO_MAX = 6.6        # 销售利润率上限（%）
-AUTO_SKIP = ["首单"]   # 兼容历史规格名保留；新上商品无首单档（2026-11-09 起）
-AUTO_MAXDEV = 0.35    # 目标价与现价偏差上限（防倍拍/成本口径不符被误改；超了只关不加价）
+# 🔴 2026-11-25：利润率/改价/双闸全部收敛到 D.PRICING（唯一权威源，改 alds_dict.PRICING 即可）；
+#    未显式写 spec.autoprice_min/max 且未写 spec.profit 时按进价分档（≤5元→6.6%，5-50元→10%）。
+AUTO_MIN = D.PRICING["autoprice_min"]      # 显式区间下限（%）
+AUTO_MAX = D.PRICING["autoprice_max"]      # 显式区间上限（%）
+AUTO_SKIP = list(D.PRICING["autoprice_skip"]) or ["首单"]  # 档位名含这些关键字不参与自动改价
+AUTO_MAXDEV = D.PRICING["autoprice_maxdev"]  # 目标价与现价偏差上限（防倍拍/成本口径不符被误改）
 # 🔴 SKU 级「不上」双闸（2026-11-03 用户定，收紧并改为 SKU 粒度）
 LIMIT_BALANCE_MAX = 500   # 货源要求「账户余额 ≥500 元」→ 该档 SKU 不上（原 1000，11-03 收紧）
-SKU_COST_MAX = 20         # 用户 2026-11-12 定：真实进价/成本 >20 元 → 该档不上；售价可超过20
-SKU_PRICE_MAX = 150       # 独立限制：该档售价 > 150 元 → 不上（高客单纠纷/退款风险大）
+SKU_COST_MAX = D.PRICING["sku_cost_max"]   # 2026-11-25 放宽到 50（原 20）
+SKU_PRICE_MAX = D.PRICING["sku_price_max"] # 独立限制：该档售价 > 150 元 → 不上（高客单纠纷/退款风险大）
 
 
 def title_weight(s):
@@ -567,7 +578,9 @@ def pick_detail_parts(text, max_chars=DESC_DETAIL_MAX, max_lines=DESC_DETAIL_LIN
 #   ① 标题必须带周期（字节优先级高于档位摘要）；
 #   ② SKU 规格值尽量带上（`30天` → `30天·每月1号`）；
 #   ③ SKU 值放不下（过长/不是时长档）→ 额外加一格「说明·…」专写周期，并在描述里提示别拍。
-SKU_VAL_MAX = 24          # 单个 SKU 规格值字数上限（超了闲鱼前台显示不全，也容易被 Edit 拒）
+SKU_VAL_MAX = 20          # 单个 SKU 规格值字数上限（服务端硬限「1-20个字符」，实测
+                          # 22 字被 PLAYBOY_ERRORCODE_ITEM_SKU_PROPERTY_VALUE_NAME_LENGTH_ILLEGAL 拒；
+                          # 超限由调用方补「说明」格或降级，本地 24 曾过宽导致 11647 建 SKU 失败）
 _PERIOD_RULES = [
     (re.compile(r"每(?:个)?月\s*(\d{1,2})\s*[号日]"), "每月%s号"),
     (re.compile(r"(?:次月|下月|第2月)\s*(\d{1,2})\s*[号日]"), "每月%s号"),
@@ -825,14 +838,38 @@ def add_period_note_sku(spec, plan, period, applies=None):
                         desc_text="%s统一充值 1 次" % period)
 
 
+def _strip_trailing_duration(name):
+    """剥掉产品名尾部的时长档位词（「七猫小说会员7天」→「七猫小说会员」）。
+
+    2026-11-19：手动写 spec 省略 title 时，产品名取自首档货源名，可能自带档位词，
+    与档位摘要拼接后会重复/错档。只剥尾部；剥完不足 2 字则保留原样（避免剥空纯档位名）。
+    仅用于自动生成标题，不改 desc 等其他字段。
+    """
+    s = str(name or "").strip()
+    _pats = (
+        r"\d+(?:\.\d+)?\s*(?:个月|季度|小时|天|日|周|年|月|季)\s*$",
+        r"(?:终身|永久|半年|双月卡|半月卡|季卡|年卡|月卡|周卡|天卡)\s*$",
+    )
+    for pat in _pats:
+        m = re.search(pat, s)
+        if m and len(s[:m.start()].strip()) >= 2:
+            return s[:m.start()].strip()
+    return s
+
+
 def _copy_title(name, plan, kaomi, period="", sku_mode="highest"):
     """标题 = 【标签】+ 产品名 + 周期 + 档位摘要 + 承诺词；按 90 字节上限逐级降级。
 
     🔴 2026-11-15（用户定）：档位摘要默认只写**在售档位中的最高档**，与主图 `highest` 同口径；
        显式 `sku_mode="all"` 才铺全部在售档位。plan 已过成本闸，故「在售」= plan。
     """
+    name = _strip_trailing_duration(name)   # 2026-11-19：剥首档货源名自带的尾部档位词
     tag = "【官方卡密】" if kaomi else "【自动充值】"
-    sign = "自动发货" if kaomi else "直充自己账号"
+    # 🔴 2026-11-29 修：卡密标题承诺词原用「自动发货」，但它在标题 BANNED_COPY
+    #    （onepipe_guard.py:44）里、也是生图到账时效禁词（replica_main_image 禁词闸），
+    #    导致卡密标题 ⑧ 违规 + 生图被拒（傲软 69902/70205/70208 实测踩坑）。
+    #    改为合规的「端内兑换」（来源标题本就写「端内兑换」），标题/生图均不再命中。
+    sign = "端内兑换" if kaomi else "直充自己账号"
     vals = []
     for p in plan:
         if p.get("first") or p.get("note"):
@@ -854,7 +891,20 @@ def _copy_title(name, plan, kaomi, period="", sku_mode="highest"):
                     scored.append((m[0], m[1], m[2], v))
             comparable = (scored and len({s[0] for s in scored}) == 1
                           and len({s[1] for s in scored}) == 1)
-            if str(sku_mode or "highest").lower() == "highest":
+            if str(sku_mode or "highest").lower() == "highest_month":
+                # 2026-11-19：跨单位（天+月）时只取月档最大值，既绕过 highest 的失败关闭，
+                # 又不像 all 那样全档罗列 —— 与主图 highest_month 同口径（都锁最高档）。
+                month_scored = [s for s in scored if s[0] == "duration" and s[1] == "month"]
+                if month_scored:
+                    best = max(s[2] for s in month_scored)
+                    top = [s[3] for s in month_scored if s[2] == best]
+                    if len(top) == 1:
+                        vals = top
+                    else:
+                        print("  [⑪] 月档最高位并列（%s）→ 标题保留全档，避免写错档" % "/".join(top))
+                else:
+                    print("  [⑪] highest_month 未找到月档 → 标题保留全档")
+            elif str(sku_mode or "highest").lower() == "highest":
                 if comparable:
                     best = max(s[2] for s in scored)
                     top = [s[3] for s in scored if s[2] == best]
@@ -868,6 +918,12 @@ def _copy_title(name, plan, kaomi, period="", sku_mode="highest"):
                 vals = [s[3] for s in sorted(scored, key=lambda x: x[2])]
         except Exception as e:
             print("  [⑪] 档位排序/最高档判定失败（%s）→ 保持原顺序" % e)
+    # 2026-11-19：SKU 名自带产品名前缀（「七猫小说会员1个月直充」）时，与产品名拼接会
+    # 整段重复。剥掉产品名前缀只留档位部分（判定已用剥前完整串算过，不影响最高档选择）。
+    if name and vals:
+        vals = [v[len(name):].strip() or v
+                if (v.startswith(name) and len(v) > len(name)) else v
+                for v in vals]
     # 档位摘要：多档时剥掉公共后缀（如「代金券」），压成「50元/100元」省字节
     # ⚠️ 公共后缀可能吃掉单位（100元代金券 vs 50元代金券 → "元代金券"），单位须留下
     _UNIT = "元个天周月年币点份张"
@@ -1041,8 +1097,10 @@ def _copy_desc(name, detail_text, plan, kaomi, period="", applies=None, buyer_fi
     if rows:
         L.append("")
         L.append("【档位对照】")
+        # 🔴 2026-11-25 用户定「以后的文案里可以不用出现sku所对应的价格，只需要出现sku即可」：
+        #    档位对照只列档位名（price 由闲鱼 SKU 选择器展示，desc 不再带价，避免改价后 desc 价过期）。
         for p in rows:
-            L.append("%s —— %.2f 元" % (plan_disp(p), float(p.get("price") or 0)))
+            L.append(plan_disp(p))
     _notes = [p for p in plan if p.get("note")]
     if _notes:
         n = _notes[0]
@@ -1124,7 +1182,19 @@ def auto_copy(spec, plan, acct):
         if not parts:
             print("           ⚠️ 详情摘不出可用要点，商品说明段留空（未整段照搬）")
     else:
-        print("  描述   : spec 已提供，保留")
+        # 🔴 生成闸（2026-11-25 用户定「每个商品 desc 一律文案库样式」）：
+        #    spec 已给 desc 也强制校验三段标准条款，缺则自动用 _copy_desc 重生成（不信任手写）。
+        #    判据正文唯一在 [[经验-踩坑手册]] §Z⑤；本闸防「手写缺三段 → 静默上线」。[摘要]
+        _clauses = ("【下单须知】", "【防骗提醒】", "【售后说明】")
+        if any(c not in str(spec.get("desc") or "") for c in _clauses):
+            _old = str(spec.get("desc") or "")
+            spec["desc"] = _copy_desc(name, text, plan, kaomi, period,
+                                      applies=spec.get("_period_applies") or [],
+                                      buyer_field=resolve_spec_buyer_field(spec))
+            print("  描述   : ⚠️ spec 已给 desc 但缺三段标准条款（%d 字）→ 已按文案库重生成 %d 字"
+                  % (len(_old), len(spec["desc"])))
+        else:
+            print("  描述   : spec 已提供，保留")
     # Buyer-facing copy may never expose supplier IDs, names, or websites.
     if spec.get("title"):
         spec["title"] = sanitize_buyer_copy(spec["title"], plan, acct)
@@ -1240,9 +1310,9 @@ def prefilter_spec_suspended(spec, acct):
 
 
 def filter_plan_limits(plan, acct, cost_max=None, price_max=None, spec=None, profit=None):
-    """SKU 级不上架闸门：成本>20、货源余额门槛≥500、售价>150 分别独立判定。
+    """SKU 级不上架闸门：成本>50、货源余额门槛≥500、售价>150 分别独立判定。
 
-    2026-11-12 用户明确：¥20 限制对象是货源成本，不是售价；售价可以超过 ¥20。
+    2026-11-25 用户明确：¥50 限制对象是货源成本，不是售价；售价可以超过 ¥50。
     另保留既有 ¥150 售价上限和货源余额门槛规则。
 
     货源余额门槛取接口 limitBalance 与描述文字（goodsDescribe/notice/info/name）中的较大值。
@@ -1294,7 +1364,8 @@ def filter_plan_limits(plan, acct, cost_max=None, price_max=None, spec=None, pro
                     _val = p.get("val") or "|".join(p.get("vals") or [])
                     _kw = str(_spec.get("keyword") or "").strip() or \
                         str(_spec.get("name") or "").strip() or _val
-                    _pf = profit if profit is not None else _spec.get("profit", D.DEFAULT_PROFIT)
+                    # 🔴 2026-11-25：profit=None → 换源后按新成本分档
+                    _pf = profit
                     _best, _cands = _SRC.find_alternate_source(
                         _val, _kw, int(p.get("acct") or acct),
                         ref_title=str(_spec.get("ref_title") or ""),
@@ -1311,9 +1382,10 @@ def filter_plan_limits(plan, acct, cost_max=None, price_max=None, spec=None, pro
                         # 换源后成本变了 → 按同一利润率重算售价，避免利润率漂移
                         try:
                             _newc = float(_best["cost"])
-                            p["price"] = round(_newc / (1.0 - float(_pf)), 2)
+                            _pf2 = _pf if _pf is not None else D.profit_of(_newc)
+                            p["price"] = round(_newc / (1.0 - float(_pf2)), 2)
                             print("  %-22s    售价重算 %.2f → %.2f（成本 %.2f / 利润率 %.1f%%）"
-                                  % ("", price, p["price"], _newc, float(_pf) * 100))
+                                  % ("", price, p["price"], _newc, float(_pf2) * 100))
                         except Exception:
                             p["price"] = price
                         kept.append(p)
@@ -1528,7 +1600,7 @@ def resolve_skus(spec, acct, profit, kind):
             raise SystemExit("档 %s 的 vals 数=%d，与维度数=%d 不符（多维度须用 vals 数组）"
                              % ("|".join(vals), len(vals), ndim))
         key = SEP.join(vals)
-        a = s.get("acct") or acct          # 档级货源账号（混源：志远 95425 / 商战 96810）
+        a = s.get("acct") or acct          # 档级货源账号（混源：志远=ACCT_ZY / 商战=ACCT_SZ，见 alds_dict.SUPPLIERS）
         cost = s.get("cost")
         if cost is None and s.get("pno"):
             cost = D.cost(s["pno"], a)
@@ -1546,7 +1618,9 @@ def resolve_skus(spec, acct, profit, kind):
             if s.get("first"):
                 price = _first_price(cost)   # 引流档定价口径
             else:
-                price = round(float(cost) / (1 - profit), 2)
+                # 🔴 2026-11-25：未显式指定利润率 → 按进价分档（≤5元→6.6%，5-50元→10%）
+                _pf = profit if profit is not None else D.profit_of(cost)
+                price = round(float(cost) / (1 - _pf), 2)
         price = round(float(price), 2)
         ppt = s.get("ppt", 1 if (cost is not None and price < float(cost)) else 2)
         plan.append({"val": key, "vals": vals, "pno": s.get("pno"), "mult": s.get("mult", 1),
@@ -1718,7 +1792,7 @@ def phase_build(gid, spec, plan, item, force):
             print("  ❌ [build] 改价失败（skuId 未变、配置安全）：%s" % json.dumps(r, ensure_ascii=False)[:170])
             return None
         print("  [build] 已改价/库存，保留 skuId %s" % [s.get("skuId") for s in newlist])
-        time.sleep(1.2)
+        _wait(1.2)
         return _dd(A.get_item(gid))
 
     # 档位集合变化（或 --force）→ 全量重建；skuId 会重排，随后必须重配 alds
@@ -1741,25 +1815,39 @@ def phase_build(gid, spec, plan, item, force):
         print("  ⚠️ [build] Edit 返回非成功：%s" % json.dumps(r, ensure_ascii=False)[:170])
     print("  [build] 重建完成，skuId%s变化：%s" % ("已" if reshuffled else "未",
           {str(k).replace(SEP, "|"): v for k, v in new_val2sid.items()}))
-    time.sleep(1.2)
+    _wait(1.2)
     return back
+
+
+def _buyer_add(spec, p, plan, acct):
+    """SKU 级使用说明：优先 spec['sku_additional']（按档位值匹配），否则 spec['additional']。
+    🔴 2026-11-27 加（per-SKU）：卡密分档说明常各不相同（如「3天一号限一次」/「含增强包」），
+    公共 additional 无法覆盖。按单维 p['val']、多维 plan_disp(p) 逐档查 sku_additional；
+    查不到再回落 spec['additional']（旧行为）。返回 None 表示不设置（交 build_sku_cfg 定）。"""
+    sku_add = spec.get("sku_additional")
+    if isinstance(sku_add, dict) and sku_add:
+        for k in (str(p.get("val") or ""), plan_disp(p)):
+            v = sku_add.get(k)
+            if v is not None:
+                return sanitize_buyer_copy(v, plan, acct)
+    base = spec.get("additional")
+    if base is not None:
+        return sanitize_buyer_copy(base, plan, acct)
+    return None
 
 
 def phase_alds(gid, spec, plan, kind):
     tpl = D.golden(kind)["sku_level"]
     acct = spec.get("acct", D.DEFAULT_ACCT)
     dim_label = "/".join(n for n, _ in spec_props(spec))
-    buyer_additional = spec.get("additional")
-    if buyer_additional is not None:
-        buyer_additional = sanitize_buyer_copy(buyer_additional, plan, acct)
-        spec["additional"] = buyer_additional
     done = 0
     for p in plan:
         a = p.get("acct") or acct          # 档级货源账号优先（混源）
+        add = _buyer_add(spec, p, plan, a)  # per-SKU 使用说明
         cur = _dd(A.get_sku_alds(gid, p["sid"]))
         if sku_ok(cur, kind, a, p["pno"], p["ppt"],
                   p.get("mult") if kind not in ("kaomi", "kaomi_multi") else None,
-                  additional=spec.get("additional")):
+                  additional=add):
             print("    %-14s 已正确，跳过" % plan_disp(p))
             continue
         cfg = D.build_sku_cfg(kind, tpl, a, sku_id=p["sid"],
@@ -1767,12 +1855,12 @@ def phase_alds(gid, spec, plan, kind):
                               pno=p["pno"], multiple=1 if kind in ("kaomi", "kaomi_multi") else p["mult"],
                               platform_price_type=p["ppt"], goods_id=gid,
                               var_key=spec.get("var_key"), var_name=spec.get("var_name"),
-                              additional=spec.get("additional"))
+                              additional=add)
         r = A.save_sku_alds(cfg)
         back = _dd(A.get_sku_alds(gid, p["sid"]))
         ok = sku_ok(back, kind, a, p["pno"], p["ppt"],
                     p.get("mult") if kind not in ("kaomi", "kaomi_multi") else None,
-                    additional=spec.get("additional"))
+                    additional=add)
         print("    %-14s pno=%-6s acc=%-6s ppt=%s %s" % (plan_disp(p), p["pno"], a, p["ppt"], "✅" if ok else "❌ %s" % str(r)[:90]))
         done += 1
     return done
@@ -1816,7 +1904,7 @@ def _ensure_vnr(gid):
     e.setdefault("afterSalesData", {})
     e["afterSalesData"]["supportVnrPolicy"] = True
     A.edit_item(e)
-    time.sleep(2.0)
+    _wait(2.0)
     c = _dd(A.get_item(gid)) or {}
     ok = bool((c.get("afterSalesData") or {}).get("supportVnrPolicy"))
     print("  [⑩] 补开「描述不符全额退」服务保障 → %s" % ok)
@@ -1833,13 +1921,13 @@ def phase_910(gid, spec, kind):
         print("  [⑨] 商品级已登记启用，跳过")
     else:
         A.add_goods([str(gid)])
-        time.sleep(0.8)
+        _wait(0.8)
         rec = _dd(A.get_goods_alds(gid)) or {}
         sister = _dd(A.get_goods_alds(golden["ref_goods"])) or {}
         payload = D.build_goods_cfg(kind, sister, gid, rec.get("idNo"))
         r = A.save_goods_alds(payload)
         print("  [⑨] AddGoods + 克隆%s 商品级(idNo=%s) → %s" % (golden["ref_goods"], rec.get("idNo"), _ok(r)))
-        time.sleep(0.6)
+        _wait(0.6)
     # ⑩ 标识直充（卡密类跳过）
     if kind in ("kaomi", "kaomi_multi"):
         print("  [⑩] 卡密类 → 跳过标识直充")
@@ -1873,7 +1961,7 @@ def phase_910(gid, spec, kind):
         if _ensure_vnr(gid):
             r = A.open_recharge([str(gid)], types)
             print("  [⑩] 重试 → %s" % json.dumps(r, ensure_ascii=False)[:200])
-    time.sleep(1.2)
+    _wait(1.2)
     rows2 = (_dd(A.search_goods("", 1, 100)) or {}).get("items") or []
     cur2 = next((x for x in rows2 if str(x.get("goodsId")) == str(gid)), {})
     print("  [⑩] 复检 apiRechargeOnOff=%s" % cur2.get("apiRechargeOnOff"))
@@ -1882,7 +1970,7 @@ def phase_910(gid, spec, kind):
 def phase_online(gid):
     A.save_goods_setting(gid, True, True)
     A.update_item_status(gid, True)
-    time.sleep(2.0)
+    _wait(2.0)
     st = None
     for x in (_dd(A.search_goods("", 1, 100)) or {}).get("items") or []:
         if str(x.get("goodsId")) == str(gid):
@@ -1943,7 +2031,7 @@ def phase_copy(gid, spec):
     r = A.edit_item(e)
     print("  [⑪] 标题/描述同步 → %s | 标题 %d字 → %d字"
           % (_ok(r), len(old_title), len(e.get("title") or "")))
-    time.sleep(2.0)
+    _wait(2.0)
     c = _dd(A.get_item(gid)) or {}
     ct = c.get("title") or ""
     cskus = [s.get("skuId") for s in (c.get("itemSkuList") or [])]
@@ -1952,6 +2040,15 @@ def phase_copy(gid, spec):
     sku_same = (cskus == old_skus)
     print("  [⑪] 回读 title=%s" % ct)
     print("  [⑪] 标题一致=%s | 描述一致=%s | SKU未重排=%s" % (title_same, desc_same, sku_same))
+    # 🔴 回读闸（2026-11-25 用户定「每个商品 desc 一律文案库样式」）：回读线上 desc 校验三段标准条款。
+    #    缺则 ❌ 告警（不静默漏）；判据正文唯一在经验-踩坑手册 §Z⑤。
+    _cl = ("【下单须知】", "【防骗提醒】", "【售后说明】")
+    _rdesc = str(c.get("desc") or "")
+    if has_desc and any(x not in _rdesc for x in _cl):
+        print("  ❌ [⑪] 回读描述缺三段标准条款（%d 字）：%s"
+              % (len(_rdesc), [x for x in _cl if x not in _rdesc]))
+    elif has_desc:
+        print("  [⑪] 回读描述含三段标准条款 ✓")
     if not title_same:
         print("  ⚠️ [⑪] 标题未生效（可能被平台审核/超长截断），请检查")
     if not sku_same:
@@ -2143,7 +2240,7 @@ def phase_images(gid, spec, plan, dry=False):
     snapshot(gid, item, "images_before")
     r = A.edit_item(e)
     print("  [⑬] 写回 → %s" % _ok(r))
-    time.sleep(3)
+    _wait(3)
     c = _dd(A.get_item(gid)) or {}
     got = c.get("imgUrls") or []
     print("  [⑬] 回读图片 %d 张（原 %d）%s" % (len(got), len(cur), "✅" if len(got) > len(cur) else "⚠️ 未增加"))
@@ -2237,6 +2334,31 @@ def phase_main_image(gid, spec):
         raise RuntimeError("主图复刻未产生线上主图 URL")
 
 
+def phase_sku_images(gid, spec, dry=False):
+    """⑮ SKU 规格图（可选，默认不做）。
+
+    🔴 2026-11-24 实测：阿奇索 SKU 图片**不是** itemSkuList 字段，而是**商品级**
+    `propertyImages`（闲鱼叫「销售属性图片」）。提交后闲鱼端每个 SKU 显示为
+    `itemDO.skuList[i].propertyImage.url`。
+
+    触发：spec 里有 `sku_images`（非空数组）才执行；spec 无该字段 = 跳过（默认不做）。
+    每个元素 {value, path}（本地图自动上传）或 {value, url, imageId, ossKey}（已有元数据）。
+    """
+    imgs = spec.get("sku_images") or []
+    if not imgs:
+        return None
+    print("\n⑮ SKU 规格图：%d 张（%s）" % (len(imgs), "DRY 预览" if dry else "执行"))
+    if dry:
+        for im in imgs:
+            print("  [dry] %s -> %s" % (im.get("value"), im.get("path") or im.get("url") or ""))
+        return None
+    from alds_kit import item as _I
+    res = _I.set_sku_images(gid, imgs)
+    for pi in res:
+        print("  ✓ %s/%s -> %s" % (pi["propertyText"], pi["valueText"], str(pi["url"])[:80]))
+    return res
+
+
 def phase_autoprice(gid, spec):
     """⑫ 自动改价：给新上的宝贝逐 SKU 打开自动改价（默认售价利润率 3.5%~4.5%）。
 
@@ -2293,12 +2415,24 @@ def phase_autoprice(gid, spec):
         print("  [⑫] 改价表无在架 SKU 记录，跳过（服务端未同步？稍后可单独跑 autoprice_set.py）")
         return {}
 
-    mid = (lo + hi) / 200.0
-    ratio = mid / (1 - mid)
-    rel_lo = lo / (mid * 100) * 100
-    rel_hi = hi / (mid * 100) * 100
-    print("  [⑫] 目标利润率 %.1f%%~%.1f%%｜期望利润=成本×%.5f｜容忍区间 %.2f%%~%.2f%%｜跳过关键字=%s"
-          % (lo, hi, ratio, rel_lo, rel_hi, "/".join(skips)))
+    # 🔴 2026-11-25：未显式写 autoprice_min/max 且未写 profit → 按进价分档（≤5元→6.6%，5-50元→10%）
+    _tiered = ("autoprice_min" not in spec and "autoprice_max" not in spec
+               and spec.get("profit") is None)
+    if _tiered:
+        print("  [⑫] 目标利润率按进价分档（≤5元→6.6%%，5-50元→10%%）｜跳过关键字=%s"
+              % "/".join(skips))
+    else:
+        if spec.get("profit") is not None and "autoprice_min" not in spec and "autoprice_max" not in spec:
+            lo = hi = float(spec["profit"]) * 100.0   # 显式 profit → 该商品统一利润率
+        else:
+            lo = float(spec.get("autoprice_min", AUTO_MIN))
+            hi = float(spec.get("autoprice_max", AUTO_MAX))
+        mid = (lo + hi) / 200.0
+        ratio = mid / (1 - mid)
+        rel_lo = lo / (mid * 100) * 100
+        rel_hi = hi / (mid * 100) * 100
+        print("  [⑫] 目标利润率 %.1f%%~%.1f%%｜期望利润=成本×%.5f｜容忍区间 %.2f%%~%.2f%%｜跳过关键字=%s"
+              % (lo, hi, ratio, rel_lo, rel_hi, "/".join(skips)))
 
     items, skip_n, dev_n = [], 0, 0
     price_map = {}   # skuId -> 最终用于描述回填的价（开启档=目标价，关闭档=线上当前价）
@@ -2318,7 +2452,17 @@ def phase_autoprice(gid, spec):
             skip_n += 1
             print("     %-24s 关闭（成本为 0/未登记）" % name[:24])
             continue
-        inc = round(cost * ratio, 4)
+        # 🔴 2026-11-25：逐档利润率 —— 分档档按进价取 D.profit_of，显式档按 spec/全局区间
+        if _tiered:
+            _pf = D.profit_of(cost)
+            _lo = _hi = float(_pf) * 100.0
+        else:
+            _lo, _hi = lo, hi
+        _mid = (_lo + _hi) / 200.0
+        _ratio = _mid / (1 - _mid)
+        _rel_lo = _lo / (_mid * 100) * 100
+        _rel_hi = _hi / (_mid * 100) * 100
+        inc = round(cost * _ratio, 4)
         target = round(cost + inc, 2)
         # 🔴 2026-11-03：自动改价不许把售价顶过 SKU_PRICE_MAX（独立的「>150 不上」规则；¥20 只限制成本）
         if target > SKU_PRICE_MAX:
@@ -2333,8 +2477,8 @@ def phase_autoprice(gid, spec):
             print("     %-24s 关闭（偏差 %.0f%%：现价 %s → 目标 %s，疑似倍拍/成本口径不符）"
                   % (name[:24], abs(target - cur) / cur * 100, cur, target))
             continue
-        st = {"Income": "%.4f" % inc, "MinIncome": "%.1f%%" % rel_lo,
-              "MaxIncome": "%.1f%%" % rel_hi, "DecimalHandling": 0, "DecimalValue": "2"}
+        st = {"Income": "%.4f" % inc, "MinIncome": "%.1f%%" % _rel_lo,
+              "MaxIncome": "%.1f%%" % _rel_hi, "DecimalHandling": 0, "DecimalValue": "2"}
         items.append({"goodsId": gid, "skuId": sid, "autoChangePrice": True,
                       "autoChangePriceSettingJson": json.dumps(st, ensure_ascii=False)})
         price_map[sid] = target
@@ -2354,7 +2498,7 @@ def phase_autoprice(gid, spec):
     if msg:
         print("  ⚠️ [⑫] 服务端有拒绝项（多为「状态-2 非上架无需改价」→ 商品还没真正上架，"
               "页面刷新后单独跑 autoprice_set.py <gid> --go 补上）")
-    time.sleep(1.5)
+    _wait(1.5)
     r2 = A._post("/api/UnAldsInfo/LoadAutoChangePriceList",
                  {"page": 1, "pageSize": 100, "goodsId": gid})
     rows2 = [x for x in ((_dd(r2) or {}).get("changePriceList") or [])
@@ -2459,7 +2603,8 @@ def main():
     gid = str(spec["goods"])
     kind = spec.get("kind", "recharge")
     acct = spec.get("acct", D.DEFAULT_ACCT)
-    profit = spec.get("profit", D.DEFAULT_PROFIT)
+    # 🔴 2026-11-25：未显式写 spec.profit → None，各定价点按 profit_of(cost) 分档
+    profit = spec.get("profit")
 
     print("=" * 74)
     print("deploy %s | kind=%s | acct=%s(%s) | 模式=%s%s"
@@ -2623,17 +2768,29 @@ def main():
     if spec.get("autoprice") is False:
         print("  spec.autoprice=false → 本次不开自动改价")
     else:
-        _lo = float(spec.get("autoprice_min", AUTO_MIN))
-        _hi = float(spec.get("autoprice_max", AUTO_MAX))
         _sk = spec.get("autoprice_skip") or AUTO_SKIP
-        _mid = (_lo + _hi) / 200.0
-        print("  利润率 %.1f%%~%.1f%%｜跳过关键字=%s｜偏差保护 >%.0f%%"
-              % (_lo, _hi, "/".join(_sk), AUTO_MAXDEV * 100))
+        _tiered = ("autoprice_min" not in spec and "autoprice_max" not in spec
+                   and spec.get("profit") is None)
+        if _tiered:
+            print("  利润率按进价分档（≤5元→6.6%%，5-50元→10%%）｜跳过关键字=%s｜偏差保护 >%.0f%%"
+                  % ("/".join(_sk), AUTO_MAXDEV * 100))
+        else:
+            if spec.get("profit") is not None and "autoprice_min" not in spec and "autoprice_max" not in spec:
+                _lo = _hi = float(spec["profit"]) * 100.0
+            else:
+                _lo = float(spec.get("autoprice_min", AUTO_MIN))
+                _hi = float(spec.get("autoprice_max", AUTO_MAX))
+            _mid = (_lo + _hi) / 200.0
+            print("  利润率 %.1f%%~%.1f%%｜跳过关键字=%s｜偏差保护 >%.0f%%"
+                  % (_lo, _hi, "/".join(_sk), AUTO_MAXDEV * 100))
         for p in plan:
             disp = plan_disp(p)
             if any(s in disp for s in _sk):
                 print("    %-22s 不参与（引流/例外档）" % disp[:22])
             else:
+                if _tiered:
+                    _pf = D.profit_of(float(p["cost"]))
+                    _mid = float(_pf)
                 _inc = round(float(p["cost"]) * (_mid / (1 - _mid)), 4)
                 print("    %-22s 开启 → 期望利润 %.4f（目标价 %.2f）" % (disp[:22], _inc, float(p["cost"]) + _inc))
 
@@ -2648,6 +2805,10 @@ def main():
             phase_images(gid, spec, plan, dry=True)
         except Exception as e:
             print("\n-- 详情图（⑬）--\n  [dry] 预演失败（不影响正式跑）：%s" % e)
+        try:
+            phase_sku_images(gid, spec, dry=True)
+        except Exception as e:
+            print("\n-- SKU 规格图（⑮）--\n  [dry] 预演失败（不影响正式跑）：%s" % e)
         print("\n[dry] 未做任何改动。加 --go 执行。")
         return
 
@@ -2666,11 +2827,13 @@ def main():
     print("\n跑前快照 → %s" % os.path.relpath(snap, os.path.dirname(HERE)))
 
     if kind in ("single", "single_recharge"):
-        price = spec.get("price") or round(float(spec.get("cost") or D.cost(spec["pno"], acct)) / (1 - profit), 2)
+        _c = float(spec.get("cost") or D.cost(spec["pno"], acct))
+        _pf = profit if profit is not None else D.profit_of(_c)
+        price = spec.get("price") or round(_c / (1 - _pf), 2)
         it2 = (item); it2["reservePrice"] = round(float(price), 2)
         A.edit_item(it2)
         print("  [build-单品] 售价 → %s" % it2["reservePrice"])
-        time.sleep(1.0)
+        _wait(1.0)
         phase_alds_single(gid, spec, kind)
     else:
         item = phase_build(gid, spec, plan, item, force)
@@ -2697,6 +2860,10 @@ def main():
         phase_images(gid, spec, plan)
     except Exception as e:
         print("  ⚠️ [⑬] 详情图处理失败，跳过（不影响已完成的 SKU/货源/文案）：%s" % e)
+    try:
+        phase_sku_images(gid, spec)
+    except Exception as e:
+        print("  ⚠️ [⑮] SKU 规格图处理失败，跳过（不影响已完成的 SKU/货源/文案/主图）：%s" % e)
     print("\n-- 自动改价（⑫）--")
     _pm = phase_autoprice(gid, spec)
     # 🔴 ⑫ 后对齐描述价与线上实付价，根除 ⑦ 对照价不符（图文价格一致）

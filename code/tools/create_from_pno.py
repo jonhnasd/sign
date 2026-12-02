@@ -49,7 +49,7 @@ from alds_kit.main_image import (gen_and_set_main_image, gen_main_prompt,
                                  get_kuaipao_key)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PROFIT = 0.066                      # 与 deploy.py DEFAULT_PROFIT 一致：售价 = 成本 / 0.934
+PROFIT = None                           # None=按进价分档（≤5元→6.6%，5-50元→10%，见 alds_dict.PRICING）；显式给小数可覆盖
 # 2026-11-12 草稿实测：搭子/伴游/地陪 → SECURITY_WARN_ERROR（地陪/伴游）。2026-11-12 用户定：命中即自改不反问。
 RISK_WORDS = ('搭子', '伴游', '地陪', '陪练', '陪玩', '自动发货', '秒到账', '秒到', '秒充')
 SERVER_FIELDS = ('id', 'createTime', 'modifyTime', 'failDesc', 'platformShopId', 'itemId')
@@ -82,7 +82,7 @@ def build_payload(prod, acct, pno, template, args):
     cost = float(prod.get('productCost') or 0)
     if cost <= 0:
         raise RuntimeError('pno=%s 成本读不到（productCost=%s），拒绝发布' % (pno, cost))
-    price = float(args.price) if args.price else round(cost / (1 - PROFIT), 2)
+    price = float(args.price) if args.price else round(cost / (1 - (PROFIT if PROFIT is not None else D.profit_of(cost))), 2)
     if price < cost:
         raise RuntimeError('售价 %.2f < 进价 %.2f，触发 NO_LOSS 硬闸' % (price, cost))
 
@@ -165,10 +165,106 @@ def title_from_plan(prod, family, args):
                           getattr(args, 'title_sku_mode', 'highest'))
 
 
+def _short_sku_val(title, tier, ptype=0):
+    """SKU 名超 20 字时，按「产品线+档位+类型」重写成合规短名。
+
+    2026-11-19 治本：阿奇索 SaveSku 对规格值有 20 字符硬上限，
+    货源标题常把「立即到账/24小时秒单/端内兑换」等营销语带进来导致超限，
+    发布成功后建 SKU 失败 → 空壳。只做名字收敛，不改 pno/cost/发货配置。
+    """
+    import re as _re
+    t = str(title or '')
+    t = _re.sub(r'【[^】]*】', '', t)          # 去【】标记段
+    t = _re.sub(r'『[^』]*』', '{TIER}', t)    # 档位段占位
+    head = t.split('{TIER}')[0].strip(' \u00b7-丨|/')  # 『』前的产品线名
+    if ptype == 2 or _re.search(r'卡密|CDK|兑换码', t):
+        typ = '卡密'
+    elif ptype == 1 or _re.search(r'直充|代充|接口', t):
+        typ = '直充'
+    else:
+        typ = ''
+    head = head[:12]  # 产品线最多 12 字，给档位+类型留位
+    name = (head + str(tier or '') + typ).strip()
+    return name[:20] if name else ''
+
+
+def _typed_sku_names(skus, family):
+    """把裸档位 SKU 名（`1天`/`7天`）升级成带产品线类型的名（`钻石会员1天`）。
+
+    🔴 2026-11-18 修（巡检 ⑲「SKU 名带类型」）：skus_from_family 出的 val
+       直接用 tier_val(标题)——「咪咕视频钻石会员1天」→「1天」，是裸时长档位，
+       过不了 ⑲。旧流程要人工手改 spec，今天在咪咕 264 上又踩一次。
+
+    做法：对每档 SKU，用其 pno 在 family 里找到对应货源标题 →
+       标题去掉档位后缀、去掉【】前缀 → 剩下的产品线描述（钻石会员/超级会员/…）
+       → 拼成 `钻石会员1天`。若 SKU 名已带类型词则原样返回。
+    """
+    try:
+        from sku_naming import has_type_word
+    except Exception:
+        return skus
+    title_by_pno = {str(x.get('productNo')): str(x.get('productTitle') or '')
+                    for x in (family or [])}
+    ptype_by_pno = {str(x.get('productNo')): x.get('productType')
+                    for x in (family or [])}
+    out = []
+    for s in skus:
+        val = str(s.get('val') or '')
+        t = title_by_pno.get(str(s.get('pno')), '')
+        ptype = ptype_by_pno.get(str(s.get('pno')))
+        # 反推产品线前缀：档位在标题末尾则直接去掉，否则去掉『』标记段
+        if t and val and t.endswith(val):
+            stem = t[: -len(val)]
+        elif t:
+            stem = re.sub(r'『[^』]*』', '', t)
+        else:
+            stem = ''
+        stem = re.sub(r'【[^】]*】', '', stem).strip(' \u00b7-|/\u4e11')
+        # 已带类型词的短名（如「钻石会员1天」）→ 原样放行，向后兼容
+        if has_type_word(val) and len(val) <= 20:
+            out.append(s)
+            continue
+        candidate = (stem + val) if stem else val
+        # 🔴 2026-11-19 治本：阿奇索 SaveSku 规格值硬上限 20 字符。
+        #   幕连/斧牛都踩过：stem 反推带出整条长标题（「…丨立即到账丨24小时秒单！」）
+        #   → 候选名 30+ 字 → 发布成功但 SKU=0 空壳。候选超长时按
+        #   「产品线+档位+类型」收敛成合规短名；≤20 字一律走原逻辑。
+        if len(candidate) > 20:
+            short = _short_sku_val(t, val, ptype)
+            if short and len(short) <= 20:
+                print('  [sku名收敛] %d字 -> %d字: %s' % (len(candidate), len(short), short))
+                out.append({**s, 'val': short})
+                continue
+            # 收敛失败也强制截断，绝不让超长名进入发布流程
+            print('  [sku名截断] %d字 -> %d字: %s' % (len(candidate), 20, candidate[:20]))
+            out.append({**s, 'val': candidate[:20]})
+            continue
+        out.append({**s, 'val': candidate} if candidate != val else s)
+    return out
+
+
+def _sku_duration_units(skus):
+    """从 spec.skus 的档位名抽取时长单位集合（如 {'day','month'}）。
+
+    复用 replica_main_image._tier_measure 的判据（唯一口径），只取 measure[1]（单位）。
+    返回单位集合；读不出单位的档（面额/未知）忽略，不参与跨单位判断。
+    """
+    units = set()
+    try:
+        from replica_main_image import _tier_measure
+    except Exception:
+        return units
+    for s in skus or []:
+        m = _tier_measure(str(s.get('val') or ''))
+        if m and m[0] == 'duration' and m[1]:
+            units.add(str(m[1]))
+    return units
+
+
 def emit_spec(meta, acct, pno, item_id, family=None, title='', desc='', additional='',
               main_image='keep', main_ref='', account_label='', template_img_url='',
               main_image_sku_mode='highest', recharge_types=None, buyer_field='',
-              title_sku_mode='highest', preview=False):
+              title_sku_mode='highest', sku_images=None, preview=False):
     """输出可喂给 deploy.py 的 spec；默认带出产品线全档（多 SKU，不是单档）。
 
     🔴 2026-11-14 模块化：主图不再是「建品脚本自己干活」，而是写进 spec 交给
@@ -179,11 +275,34 @@ def emit_spec(meta, acct, pno, item_id, family=None, title='', desc='', addition
     """
     kind = 'recharge' if meta['productType'] == 1 else 'kaomi'
     # 🔴 2026-11-14 收口：档位列表由 supplier.skus_from_family 唯一生成（与 ID 链路的
-    #    supplier.build_skus 同一实现）；with_cost=False 保持「价格留空让 deploy 现场取」，
-    #    不把可能过期的清单价写死进 spec。
-    skus = skus_from_family(family, pno, with_cost=False)
+    #    supplier.build_skus 同一实现）。
+    # 🔴 2026-11-25 修：with_cost=False→True。实测 deploy 现场 D.cost() 对志远走 v3 通道
+    #    不稳定（11641/11642 取到、11644 取不到 → 触发「无法核实真实成本」中止，整批 SKU 没建）。
+    #    而阿奇索侧 GetSupplierProductList 的 productCost 是**实时**接口（非过期快照），
+    #    with_cost=True 让 spec 直接带实时清单价，deploy 优先用 spec.cost、不再现场取。
+    skus = skus_from_family(family, pno, with_cost=True)
     if not skus:
         skus = [{'val': str(pno), 'pno': str(pno)}]
+    # 🔴 2026-11-18：裸档位名（1天/7天）过不了巡检 ⑲，自动补产品线类型词
+    skus = _typed_sku_names(skus, family)
+    # 🔴 2026-11-19 修正（用户定「默认最高档」）：档位跨单位（如 天卡+月卡）时 highest 会在
+    #    deploy 主图预检抛 SkuDisplayError（商品已发布但 0 SKU）。旧实现一律自动切 all 全档并列
+    #    ——这正是「标题/主图默认最高档」没落实的代码根源（爱语境全档、海豚三档并列）。
+    #    新口径：有「月档」时自动切 highest_month（只取月档最大值，既绕过跨单位拦停又只显示最高档）；
+    #    无月档（如 天+周）仍回落 all（无 meme 可锁，全档并列是唯一安全解）。仅用户显式指定非默认模式时不干预。
+    #    标题同步：主图切 highest_month 时标题也切 highest_month，避免标题全档罗列与图不一致。
+    _units = _sku_duration_units(skus)
+    if len(_units) > 1 and str(main_image_sku_mode or 'highest').lower() == 'highest':
+        if 'month' in _units:
+            main_image_sku_mode = 'highest_month'
+            if str(title_sku_mode or 'highest').lower() == 'highest':
+                title_sku_mode = 'highest_month'
+            print('  [主图/标题] 档位单位混杂(%s)且有月档 → 自动 highest_month（锁月档最高，避免 highest 跨单位拦停）'
+                  % '/'.join(sorted(_units)))
+        else:
+            main_image_sku_mode = 'all'
+            print('  [主图] 档位单位混杂(%s)且无月档 → 自动 all（无月档可锁，全档并列兜底）'
+                  % '/'.join(sorted(_units)))
     spec = {
         'goods': str(item_id) if item_id else '',
         'kind': kind,
@@ -215,6 +334,9 @@ def emit_spec(meta, acct, pno, item_id, family=None, title='', desc='', addition
         spec['account_label'] = account_label
     if template_img_url:
         spec['template_img_url'] = template_img_url
+    # 🔴 2026-11-24：SKU 规格图（可选，默认不做）。非空才写进 spec，deploy ⑮ 才执行。
+    if sku_images:
+        spec['sku_images'] = sku_images
     # 买家填写文案走唯一出口（规则在 replica_main_image，supplier 只是取用）
     if kind == 'recharge':
         _bf = _supplier.buyer_field_of(pno, acct)
@@ -242,6 +364,39 @@ def emit_spec(meta, acct, pno, item_id, family=None, title='', desc='', addition
 AGGRO_WORDS = ('搭子', '伴游', '地陪', '自动发货', '秒到', '秒充', '代充', '代购',
                '黄牛', '私下', '微信', '加我', '联系方式', '兼职', '引流', '刷单',
                '返利', '佣金', '离线', '秒回', '24h', '24小时')
+
+
+def _parse_sku_images(raw):
+    """解析 --sku-images 为 [{"value","path"}...]，空/未传返回 None。
+
+    支持三种写法（值一律转成 [{"value","path"}] 列表）：
+      ① JSON 字符串   '[{"value":"周卡","path":"C:/a.png"}]'
+      ② .json 文件    路径结尾 .json 且存在 → 读文件内容当 ①
+      ③ value=path    "周卡=C:/a.png,月卡=C:/b.png"
+    """
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.lower().endswith('.json') and os.path.exists(s):
+        s = open(s, encoding='utf-8').read().strip()
+    if s.startswith('['):
+        arr = json.loads(s)
+        if not isinstance(arr, list):
+            raise SystemExit('--sku-images JSON 应为数组，收到：%r' % str(s)[:120])
+        return arr
+    if s.startswith('{'):
+        obj = json.loads(s)
+        return [{"value": str(k), "path": str(v)} for k, v in obj.items()]
+    out = []
+    for part in s.split(','):
+        part = part.strip()
+        if not part or '=' not in part:
+            continue
+        v, p = part.split('=', 1)
+        out.append({"value": v.strip(), "path": p.strip()})
+    return out or None
 
 
 # 🔴 主图能力（get_kuaipao_key / gen_main_prompt / set_main_image / strip_template_images /
@@ -390,7 +545,7 @@ def publish(draft_id, timeout=90):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--acct', type=int, default=95425, help='供货商账号 idNo（志远 95425 / 思券 99569）')
+    ap.add_argument('--acct', type=int, default=D.DEFAULT_ACCT, help='供货商账号 idNo（志远 / 思券，见 alds_dict.SUPPLIERS）')
     ap.add_argument('--pno', help='货源商品编号，如 26374')
     ap.add_argument('--keyword', default='', help='缩小货源目录搜索的关键词；留空=全量翻页')
     ap.add_argument('--title', default='', help='覆盖自动标题')
@@ -414,11 +569,21 @@ def main():
                          '留空则按货源参数模板+介绍文字+图片OCR自动推断，推断不出会在发布前中止')
     ap.add_argument('--allow-default-desc', action='store_true',
                     help='允许在上游无文字素材且未给 --desc 时使用草稿默认描述（默认禁止：会停在 78 字缺档位对照）')
-    ap.add_argument('--title-sku-mode', choices=('highest', 'all'), default='highest',
-                    help='标题档位摘要模式：默认 highest（只写在售最高档）；all 写全部在售档位')
-    ap.add_argument('--main-image-sku-mode', choices=('highest', 'all'), default='highest',
-                    help='主图档位展示模式：默认 highest（出售中最高档）；all 展示上架的全部档位并提醒')
+    ap.add_argument('--title-sku-mode', choices=('highest', 'all', 'highest_month'), default='highest',
+                    help='标题档位摘要模式：默认 highest（只写在售最高档）；all 写全部在售档位；highest_month 只写月档最高（跨单位时用）')
+    ap.add_argument('--main-image-sku-mode', choices=('highest', 'all', 'highest_month'), default='highest',
+                    help='主图档位展示模式：默认 highest（出售中最高档）；all 展示全部档位；highest_month 只展示月档最高（跨单位时用）')
+    ap.add_argument('--sku-images', default='',
+                    help='SKU 规格图（可选，默认不做）。给每个规格值配一张图。格式：'
+                         'JSON 字符串/文件 "[{\\"value\\":\\"周卡\\",\\"path\\":\\"C:/a.png\\"}]"，'
+                         '或 value=path 映射 "周卡=C:/a.png,月卡=C:/b.png"。传了才执行，不传=不加规格图。')
     args = ap.parse_args()
+    # 🔴 2026-11-24：SKU 规格图（可选，默认不做）。未传 --sku-images → None → spec 无该字段。
+    _sku_images = _parse_sku_images(args.sku_images)
+    if _sku_images:
+        print('SKU 规格图：%d 张（将写入 spec.sku_images，deploy ⑮ 执行）' % len(_sku_images))
+        for _im in _sku_images:
+            print('  - %s -> %s' % (_im.get('value'), _im.get('path') or _im.get('url') or ''))
 
     if args.delete:
         print('DeleteDraft:', json.dumps(delete_draft(args.delete), ensure_ascii=False)[:400])
@@ -605,6 +770,7 @@ def main():
                                   account_label=_buyer_label,
                                   main_image_sku_mode=args.main_image_sku_mode,
                                   title_sku_mode=args.title_sku_mode,
+                                  sku_images=_sku_images,
                                   preview=True))
         return
 
@@ -647,7 +813,8 @@ def main():
                     template_img_url=template_img_url,
                     main_image_sku_mode=args.main_image_sku_mode,
                     title_sku_mode=args.title_sku_mode,
-                    recharge_types=_types, buyer_field=_buyer_label)
+                    recharge_types=_types, buyer_field=_buyer_label,
+                    sku_images=_sku_images)
     print('spec →', out)
 
     if item_id:

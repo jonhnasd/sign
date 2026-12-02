@@ -23,23 +23,44 @@ RECHARGE_TYPE = {1: "手机号", 2: "固话", 4: "平台账号", 8: "QQ号", 16:
                  128: "剪映号", 256: "ID类(抖音号/快手ID)"}
 PLATFORM_ACCOUNT = [4]
 
-# ============ 货源映射 ============
-ACCT_PLATFORM = {95425: "卡密 zy.kkam", 95105: "星芒 xmang", 95131: "省省 ssyq", 95329: "追梦 sup12",
-                 96810: "商战 qqkami",
-                 93310: "千城 (无v3接口·不可自动校验)",
+# ============ 货源映射（唯一权威源：改账号 ID 只动 SUPPLIERS）============
+# 🔴 2026-11-25 收敛为单一变量：账号 ID 只在这里写死，其余代码全部引用派生常量。
+SUPPLIERS = {
+    "zy": {"acct": 95425, "name": "志远"},   # 默认首选（最便宜）
+    "sz": {"acct": 96810, "name": "商战"},
+    "sq": {"acct": 99569, "name": "思券"},
+    "xm": {"acct": 95105, "name": "星芒"},
+    "ss": {"acct": 95131, "name": "省省"},
+    "zm": {"acct": 95329, "name": "追梦"},
+    "qc": {"acct": 93310, "name": "千城"},
+}
+# 派生 ID 常量（改 SUPPLIERS 一处 → 全链路生效）
+ACCT_ZY = SUPPLIERS["zy"]["acct"]
+ACCT_SZ = SUPPLIERS["sz"]["acct"]
+ACCT_SQ = SUPPLIERS["sq"]["acct"]
+ACCT_XM = SUPPLIERS["xm"]["acct"]
+ACCT_SS = SUPPLIERS["ss"]["acct"]
+ACCT_ZM = SUPPLIERS["zm"]["acct"]
+ACCT_QC = SUPPLIERS["qc"]["acct"]
+# 名称映射（acct → 中文名）
+ACCT_NAME = {s["acct"]: s["name"] for s in SUPPLIERS.values()}
+
+ACCT_PLATFORM = {ACCT_ZY: "卡密 zy.kkam", ACCT_XM: "星芒 xmang", ACCT_SS: "省省 ssyq",
+                 ACCT_ZM: "追梦 sup12", ACCT_SZ: "商战 qqkami",
+                 ACCT_QC: "千城 (无v3接口·不可自动校验)",
                  # 思券（2026-11-09 用户实证：账号可用，页面发货设置里能选到、能绑关联商品）
-                 99569: "思券 siquan"}
+                 ACCT_SQ: "思券 siquan"}
 # 有 v3 接口、可自动校验「起购区间 min/max」的货源。
 # 注意：余额校验不看这个集合 —— 思券 99569 的余额已能走手机通道直读（2026-11-12）。
-VERIFIABLE_ACCTS = {95425, 95105, 95131, 95329, 96810}
-DEFAULT_ACCT = 95425          # 志远（用户定：默认首选，最便宜）
+VERIFIABLE_ACCTS = {ACCT_ZY, ACCT_XM, ACCT_SS, ACCT_ZM, ACCT_SZ}
+DEFAULT_ACCT = ACCT_ZY          # 志远（用户定：默认首选，最便宜）
 
 # 🔴 2026-11-09：思券走**阿奇索货源接口**取价，不用它自己的 v3 站点。
 #    背景：思券站 88.sqqy88.cn 自 2026-11-03 起返回 200 空正文（PHP 静默 exit），
 #    v3 通道全线不通；但阿奇索侧的 /api/AcprSerivces/GetSupplierProductList 正常，
 #    且其 productCost 与思券 goods_price **实测分毫不差**（2026-11-09 九档逐一核对）。
 #    该接口真实参数名是 `idNo`（供货商账号 ID），不是 supplierAccountId。
-ALDS_SIDED_ACCTS = {99569}     # 走阿奇索侧取价的账号
+ALDS_SIDED_ACCTS = {ACCT_SQ}     # 走阿奇索侧取价的账号
 
 
 # ============ 阿奇索侧货源查询（思券等 v3 不通的货源）============
@@ -95,7 +116,48 @@ def alds_sided_purchasable(acct, pno):
 
 
 # ============ 全店基准 ============
-DEFAULT_PROFIT = 0.066        # 售价 = 进价 / (1-0.066)  —— 2026-11-09 用户定 6.6%
+# ============================================================
+# 🔴 定价配置（唯一权威源 —— 改这里，全链路生效；2026-11-25 用户定「做个变量以后好修改」）
+#    语义：售价 = 进价 / (1 - 利润率)；利润率按进价分档。
+#    · spec.profit（单个商品显式利润率）覆盖分档；
+#    · spec.autoprice_min / autoprice_max（单个商品显式自动改价区间 %）覆盖全局 autoprice。
+# ============================================================
+PRICING = {
+    # —— 进价分档利润率：按进价从低到高逐档匹配，取第一个 max_cost >= 进价 的 rate ——
+    "profit_tiers": [
+        {"max_cost": 5.0,  "rate": 0.066},   # 0 < 进价 ≤ 5元  → 6.6%
+        {"max_cost": 50.0, "rate": 0.10},    # 5 < 进价 ≤ 50元 → 10%
+    ],
+    # —— 进价/售价闸（该档命中即不上）——
+    "sku_cost_max": 50.0,    # 真实进价 > 50元 → 该档不上（2026-11-25 由 20 放宽：可上 0-50 元进价商品）
+    "sku_price_max": 150.0,  # 该档售价 > 150元 → 不上（高客单纠纷/退款风险大）
+    # —— 自动改价（⑫）：spec 未显式写 autoprice_min/max 且未写 profit 时，按 profit_tiers 分档 ——
+    "autoprice_min": 6.6,      # 显式区间下限（%）
+    "autoprice_max": 6.6,      # 显式区间上限（%）
+    "autoprice_skip": [],      # 档位名含这些关键字的档不参与自动改价
+    "autoprice_maxdev": 0.35,  # 目标价与现价偏差上限（防倍拍/成本口径不符被误改；超了只关不加价）
+}
+DEFAULT_PROFIT = PRICING["profit_tiers"][0]["rate"]   # 兼容保留：旧代码 spec.get("profit", DEFAULT_PROFIT) 语义
+# 派生常量（对外兼容；实际判定一律走 PRICING / profit_of）
+PROFIT_LOW = PRICING["profit_tiers"][0]["rate"]
+PROFIT_HIGH = PRICING["profit_tiers"][1]["rate"]
+PROFIT_SPLIT = PRICING["profit_tiers"][0]["max_cost"]
+
+
+def profit_of(cost):
+    """按进价取利润率：进价 ≤ 5元 → 6.6%；5 < 进价 ≤ 50元 → 10%（PRICING.profit_tiers）。
+
+    未显式指定利润率的档按此分档；spec.profit 显式给定时仍以 spec 为准。
+    售价 = 进价 / (1 - 利润率)。
+    """
+    try:
+        c = float(cost)
+    except (TypeError, ValueError):
+        c = 0.0
+    for t in PRICING["profit_tiers"]:
+        if c <= float(t["max_cost"]):
+            return float(t["rate"])
+    return PRICING["profit_tiers"][-1]["rate"]   # 超过所有档 → 取最高档（理论上被 sku_cost_max 挡住）
 DEFAULT_STOCK = 9999
 FIRST_ORDER_MIN_PRICE = 5.0   # 引流款参考下限（**非硬规则**：实测 Q币4.81/快手4.58 等低于5元属正常，仅提示）
 

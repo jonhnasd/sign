@@ -359,8 +359,50 @@ def update_item_status(gid, online=True, virtual_game_goods=False):
                   "virtualGameGoods": bool(virtual_game_goods)})
 
 
-def edit_item(payload):
-    """整体保存商品（改 SKU / 价格 都走这里）。payload = GetItemInfo 的 data.data 改后整体。"""
+CATEGORY_LOCK_MSG = (
+    "🔴 ID 流程禁止改类目（2026-11-15 用户定）：payload 的类目与线上不一致，已拒绝写入。\n"
+    "   规则：**新建宝贝必须有类目选择**（走 create_from_pno.py 的 category_route.resolve）；\n"
+    "         **ID 流程（在已有商品上补 SKU / 改文案 / 换图）不需要类目选择，一律不碰类目**。\n"
+    "   已有商品的类目只能去闲鱼 App 改；用 API 改会被服务端拒（[2]-[25] 类目检查限制），\n"
+    "   且改错了改不回来 —— 2026-11-15 就是拿线上商品 1098282127320 试改类目，把它改坏的。"
+)
+
+
+def _live_category(gid):
+    """回读线上商品的 (categoryId, channelCatId)；读不到返回 (None, None)。"""
+    try:
+        g = get_item(gid) or {}
+        d = g.get("data") or {}
+        if isinstance(d.get("data"), dict):
+            d = d["data"]
+        return d.get("categoryId"), d.get("channelCatId")
+    except Exception:
+        return None, None
+
+
+def edit_item(payload, allow_category_change=False):
+    """整体保存商品（改 SKU / 价格 都走这里）。payload = GetItemInfo 的 data.data 改后整体。
+
+    🔴 **类目闸（2026-11-15）**：ID 流程不允许改类目。payload 里若带了与线上不同的
+    categoryId / channelCatId，一律抛错，而不是「顺手把类目改对」。
+    这不是保守，是因为改已有商品类目：① 服务端基本会拒 ② 改错 API 改不回来。
+
+    真的需要换类目时，传 allow_category_change=True 显式声明，并在文案里写清原因。
+    """
+    gid = payload.get("id") or payload.get("goodsId") or payload.get("itemId")
+    if not allow_category_change and gid:
+        live_id, live_ch = _live_category(gid)
+        if live_id is None and live_ch is None:
+            # 读不到线上类目：无法比对。不静默放行也不硬拦，明确告警让人看见。
+            print("   ⚠️ 类目闸：读不到商品 %s 的线上类目，本次未做类目一致性校验" % gid)
+        else:
+            for field, live in (("categoryId", live_id), ("channelCatId", live_ch)):
+                if field not in payload or live is None:
+                    continue
+                if str(payload.get(field)) != str(live):
+                    raise RuntimeError(
+                        CATEGORY_LOCK_MSG + "\n   %s：线上=%s → payload=%s"
+                        % (field, live, payload.get(field)))
     return _post("/api/GoodsManage/Edit", payload)
 
 

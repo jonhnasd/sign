@@ -37,6 +37,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import alds_dict as D
+
 import preflight_env
 
 HERE = Path(__file__).resolve().parent
@@ -95,9 +97,9 @@ def _build_onepipe_argv(body: dict):
     if not re.fullmatch(r"[0-9A-Za-z_-]{1,40}", str(pno)):
         raise ValueError("pno 只能是字母/数字/_/-，且不超过 40 字符")
     try:
-        acct = int(body.get("acct", 95425))
+        acct = int(body.get("acct", D.DEFAULT_ACCT))
     except (TypeError, ValueError):
-        raise ValueError("acct 必须是整数（志远 95425 / 思券 99569）")
+        raise ValueError("acct 必须是整数（见 alds_dict.SUPPLIERS）")
 
     dry = body.get("dry", True)
     if not isinstance(dry, bool):

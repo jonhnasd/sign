@@ -64,3 +64,44 @@ def upload_file(path, name=""):
     nm = name or os.path.basename(path)
     with open(path, "rb") as f:
         return upload_media(f.read(), nm)
+
+
+def upload_media_detail(raw, name="upload.png"):
+    """图片 bytes → {imageId, ossKey, url, agisoImgUrl}（SKU 规格图用）。
+
+    与 upload_media 的区别：额外带出 ossKey 和带 x-oss-process 缩略参数的
+    agisoImgUrl，便于构造阿奇索商品级 `propertyImages`（每个规格值一张图）。
+
+    - url          = 原始 oss 直链（无缩略参数），作 propertyImages[].url 首选
+    - agisoImgUrl  = MediaUpload 原样返回（带 ?x-oss-process=image/resize,... 缩略）
+    """
+    if not A.TOKEN:
+        A.TOKEN = A.token_from_browser(open_if_missing=False)
+    b = "----wb" + uuid.uuid4().hex
+    ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ".png"
+    ctype = _CTYPE.get(ext, "image/png")
+    body = ('--%s\r\nContent-Disposition: form-data; name="files"; filename="%s"\r\n'
+            'Content-Type: %s\r\n\r\n' % (b, name, ctype)).encode()
+    body += raw + ('\r\n--%s--\r\n' % b).encode()
+    req = urllib.request.Request(
+        A.BASE + MEDIA_UPLOAD_PATH, data=body, method="POST",
+        headers={"Content-Type": "multipart/form-data; boundary=" + b,
+                 "Authorization": "Bearer " + A.TOKEN,
+                 "x_front": "1", "X-Requested-With": "XMLHttpRequest"})
+    with _opener().open(req, timeout=120) as r:
+        d = json.loads(r.read().decode("utf-8", "ignore"))
+    dd = ((d or {}).get("data") or {}).get("data") or {}
+    if not dd.get("ossKey"):
+        raise RuntimeError("MediaUpload 失败: " + json.dumps(d, ensure_ascii=False)[:200])
+    return {"imageId": dd.get("imageId"),
+            "ossKey": dd["ossKey"],
+            "url": OSS_BASE + dd["ossKey"],
+            "agisoImgUrl": dd.get("agisoImgUrl") or (OSS_BASE + dd["ossKey"])}
+
+
+def upload_file_detail(path, name=""):
+    """本地文件 → upload_media_detail。"""
+    import os
+    nm = name or os.path.basename(path)
+    with open(path, "rb") as f:
+        return upload_media_detail(f.read(), nm)

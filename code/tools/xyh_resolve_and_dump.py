@@ -68,7 +68,9 @@ DETAIL_JS = r"""(async function(iid){
   var cands=[it.desc, it.description, it.itemDesc, rd.desc, rd.description];
   if(it.descUrl && typeof it.descUrl==='object'){ cands.push(it.descUrl.desc, it.descUrl.content); }
   for(var i=0;i<cands.length;i++){ if(typeof cands[i]==='string' && cands[i].length>desc.length){desc=cands[i];} }
-  var imgs=(it.images||[]).map(function(x){return (x&&x.url)||x||'';});
+  var imgs=(it.imageInfos||it.images||[]).map(function(x){
+     if(typeof x==='string') return x;
+     return (x&&(x.url||x.path||x.imgUrl||x.picUrl))||'';}).filter(Boolean);
   return JSON.stringify({ok:true, title:it.title||'', desc:desc,
      min:((it.minPrice||0)/100), max:((it.maxPrice||0)/100),
      sold:it.soldCnt||'', browse:it.browseCnt||'', wish:it.wantCnt||'',

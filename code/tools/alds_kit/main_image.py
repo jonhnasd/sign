@@ -12,6 +12,7 @@
 
 参考图优先级：调用方 --ref > 固定素材库该 pno 的商品图 > 停止（报缺图）。
 """
+import json
 import os
 import subprocess
 import sys
@@ -39,13 +40,83 @@ CRED_YAML = str((_CFG.credentials if _CFG else None) or
                 r"C:\Users\Administrator\Desktop\obisidian\obisidian\secrets\credentials.sops.yaml")
 KUAIPIAO_GEN = str((_CFG.kuaipao_gen if _CFG else None) or
                    r"C:\Users\Administrator\Desktop\workbuddy\文档提取\_yq_poster\kuaipao_gen.py")
-KUAIPIAO_MODEL = "gpt-image-2.6"
+
+# 🔴 2026-11-18 修：模型名写死成 `gpt-image-2.6` 是**不存在的裸名**，
+#    服务端只有带后缀的变体 → 每次生图都报
+#    `model_not_found — No available channel under group gpt_绘图`，
+#    被误判成「生图 API 挂了」，实际只是名字错了（当天实测 5 个都能用）。
+#    现在按优先级试，且**运行时用 /v1/models 校验**，名字再变也能自愈。
+KUAIPIAO_MODEL = "gpt-image-2.6-flare"
+KUAIPIAO_MODEL_CANDIDATES = [
+    "gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
+    "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2",
+]
+_MODEL_OK = {}          # 进程内缓存：{候选名: 是否可用}
+_KEY_CACHE = None       # 🔴 2026-11-25 提速：进程内复用已解密的 key（sops 子进程只跑一次）
+_MODELS_CACHE = None    # 🔴 2026-11-25 提速：进程内复用 /v1/models 结果（网络只查一次）
+
+
+def list_kuaipao_models(key=None, base_url=""):
+    """拉服务端可用模型 id 列表。失败返回 []（调用方退回候选表顺序试）。
+    🔴 2026-11-25 提速：默认参数（key/base_url 空）时进程内缓存结果，网络+key 只取一次。"""
+    global _MODELS_CACHE
+    _cache_ok = (key is None and not base_url)   # 调用前快照：key/base_url 都是默认才走缓存
+    if _cache_ok and _MODELS_CACHE is not None:
+        return _MODELS_CACHE
+    import urllib.request
+    key = key or get_kuaipao_key()
+    base = (base_url or "https://kuaipao.ai").rstrip("/")
+    try:
+        req = urllib.request.Request(base + "/v1/models",
+                                     headers={"Authorization": "Bearer " + key})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=30) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        models = [str(m.get("id")) for m in (d.get("data") or []) if m.get("id")]
+        if _cache_ok:
+            _MODELS_CACHE = models
+        return models
+    except Exception:
+        if _cache_ok:
+            _MODELS_CACHE = []   # 失败也缓存为空，避免每件都重试网络；调用方退候选表顺序试
+        return []
+
+
+def resolve_kuaipao_model(preferred=""):
+    """选出真实存在的模型名：显式指定 > 候选表里第一个服务端确实有的 > 原样返回。
+
+    这样上游改名/下线时不用再改代码，最多退到下一个可用变体。
+    """
+    want = str(preferred or KUAIPIAO_MODEL).strip()
+    if _MODEL_OK.get(want):
+        return want
+    avail = list_kuaipao_models()
+    if avail:
+        if want in avail:
+            _MODEL_OK[want] = True
+            return want
+        for c in [want] + KUAIPIAO_MODEL_CANDIDATES:
+            if c in avail:
+                _MODEL_OK[c] = True
+                print("     ℹ️ 模型 %r 不在服务端列表，自动改用 %r" % (want, c))
+                return c
+        # 服务端有模型但都不在候选表：挑第一个 gpt-image* 或最后一个
+        pick = next((m for m in avail if m.startswith("gpt-image")), avail[-1])
+        _MODEL_OK[pick] = True
+        print("     ℹ️ 候选表全不匹配，改用服务端首个图像模型 %r" % pick)
+        return pick
+    return want
 
 
 def get_kuaipao_key():
-    """快跑 key 走 sops 加密凭据，运行时解密、明文不落盘。"""
+    """快跑 key 走 sops 加密凭据，运行时解密、明文不落盘。
+    🔴 2026-11-25 提速：进程内只解密一次，后续调用直接复用（批量多件不再重复跑 sops 子进程）。"""
+    global _KEY_CACHE
+    if _KEY_CACHE:
+        return _KEY_CACHE
     if os.environ.get("KUAIPAO_API_KEY"):
-        return os.environ["KUAIPAO_API_KEY"]
+        _KEY_CACHE = os.environ["KUAIPAO_API_KEY"]
+        return _KEY_CACHE
     env = dict(os.environ)
     env["SOPS_AGE_KEY_FILE"] = SOPS_KEY_FILE
     try:
@@ -59,7 +130,8 @@ def get_kuaipao_key():
     for line in out.stdout.splitlines():
         s = line.strip()
         if s.startswith("key:") or s.startswith("key "):
-            return s.split(":", 1)[1].strip().strip('"').strip("'")
+            _KEY_CACHE = s.split(":", 1)[1].strip().strip('"').strip("'")
+            return _KEY_CACHE
     raise RuntimeError("sops 解密结果中未找到 kuaipao.key: " + out.stdout[:200])
 
 
@@ -211,13 +283,27 @@ def gen_and_set_main_image(gid, title, dry, pno, acct, cli_ref='', upload=True,
     open(tmp_p, "w", encoding="utf-8").write(prompt)
     env = dict(os.environ)
     env["KUAIPAO_API_KEY"] = get_kuaipao_key()
-    print("     复刻式生图（%s，图生图）｜参考图: %s" % (KUAIPIAO_MODEL, str(ref_src)[:110]))
+    _model = resolve_kuaipao_model(KUAIPIAO_MODEL)
+    print("     复刻式生图（%s，图生图）｜参考图: %s" % (_model, str(ref_src)[:110]))
     print("     档位(自身SKU): %s ｜ 买家填写: %s" % (
         " / ".join(sku_labels), account_label or "无（不印填写句）"))
     print("     ⚠️ 出图后逐字核验白名单: %s" % " / ".join(
         R.text_whitelist(name, sku_labels, account_label)))
+    # 🔴 2026-11-25 速度优化：主图已逐字核验 且 输入（标题/档位/买家字段/参考图）未变 → 跳过重生成。
+    #    本次批量里 3 件因小修重跑 deploy，每次都白白重烧 3-5 分钟主图 —— 加这道幂等闸。
+    _prev = R.read_manifest(gid)
+    _new_sha = R.sha256_text(prompt)
+    if (_prev.get("whitelist_verified") and _prev.get("prompt_sha256") == _new_sha
+            and _prev.get("ref_url") == ref.get("ref_url")
+            and _prev.get("uploaded") and _prev.get("main_img_url")):
+        print("     ⏭️ 主图已逐字核验且输入未变（prompt sha 一致），跳过重生成 → 复用 %s"
+              % str(_prev.get("main_img_url"))[:90])
+        for f in (tmp_p, ref_local):
+            if os.path.exists(f):
+                os.remove(f)
+        return _prev["main_img_url"]
     r = subprocess.run([sys.executable, KUAIPIAO_GEN, "--prompt-file", tmp_p,
-                        "--out", tmp_o, "--model", KUAIPIAO_MODEL, "--ref", ref_local],
+                        "--out", tmp_o, "--model", _model, "--ref", ref_local],
                        capture_output=True, text=True, env=env, timeout=360,
                        # 🔴 2026-11-15：Windows 默认 GBK 解码子进程输出，中文/emoji 会抛
                        #    UnicodeDecodeError（0x80）并顶到线程里，表现为 exit code 1
