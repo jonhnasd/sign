@@ -57,7 +57,7 @@ REVIEW_TTL_DAYS = {
     "索引": 45, "长期记忆": 45, "用户级记忆": 45,
     "项目": 90, "项目笔记": 90, "操作笔记": 90,
     "操作": 120,
-    "规则": 180, "规范": 180, "经验手册": 180, "经验": 180,
+    "规则": 180, "规范": 180, "经验手册": 180, "经验": 180, "术语表": 180,
 }
 # ---- 冲突覆盖（2026-12-02 加）----
 # 一行里出现这些字样 = 在讲旧说法。旧说法必须进 <details> 折叠块或带「正文见」指针，
@@ -705,6 +705,28 @@ def main():
     top = sorted(loose_by.items(), key=lambda kv: -kv[1])[:6]
     print(f"   ⚠ 操作/项目/经验类仍有 {loose} 行新旧并排（只计数不判红）：" +
           "，".join(f"{k} {v}" for k, v in top))
+
+    # ---- 17 单行长度 ----
+    # 只计数不判红：存量是历史，硬判会让体检常红；新写守 300，写到哪篇顺手清到哪篇。
+    print("\n【17】单行长度（正文单行 >300 字只计数；新写守 300）")
+    long_by = {}
+    for p in md_root():
+        name = os.path.basename(p)
+        if name in AUTO_GEN:
+            continue
+        in_code, n = False, 0
+        for line in read(p).split("\n"):
+            if line.strip().startswith("```"):
+                in_code = not in_code
+                continue
+            if not in_code and len(line) > 300:
+                n += 1
+        if n:
+            long_by[name] = n
+    tot = sum(long_by.values())
+    for name, n in sorted(long_by.items(), key=lambda kv: -kv[1])[:8]:
+        print(f"   ⚠ {n:>3} 行  {name}")
+    print(f"   合计 {tot} 行" + ("（全库已清零 ✓）" if not tot else ""))
 
     print("\n" + "=" * 62)
     if problems:

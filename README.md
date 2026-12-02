@@ -215,16 +215,15 @@ bash C:/Users/Administrator/.workbuddy/tools/crypto/publish.sh <仓库名> --che
 bash C:/Users/Administrator/.workbuddy/tools/crypto/gen-changelog.sh [天数]   # 默认 30
 ```
 
-### 统一 frontmatter
-
-```bash
-"C:/Users/Administrator/.workbuddy/binaries/python/envs/default/Scripts/python.exe" \
-  "C:/Users/Administrator/.workbuddy/tools/adb/fix_frontmatter.py"
-```
+### 统一 frontmatter（手工改，别跑旧脚本）
 
 字段（8 个）：`created / updated / tags / type / status / execution / verified_at / review_by`
 `status` 语义：**active** 现行可照做 · **legacy** 历史留档（别照做业务决策）· **draft** 草稿
 `execution` 语义见 [[规则-知识库元约束]] M4：`write_verified` / `read_only` / `blocked` / `unspecified`
+`review_by` 不手填：重新核实后把 `verified_at` 改成当天，再跑 `python check_vault.py --fix-review-by`，它按文档类型自动写。
+
+> [!warning] 别跑 `fix_frontmatter.py`
+> 它只维护最早 20 份笔记的规格、日期写死 2026-11-05，还会用规格值强制覆盖 `status`。库里现在有 50 多篇笔记，跑一次会改坏一批。2026-12-02 起停用，待重写。
 
 ---
 
