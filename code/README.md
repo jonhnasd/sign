@@ -51,7 +51,7 @@ code/
 │   ├── agiso_direct.py     阿奇索接口直连
 │   └── alds_kit/           能力层（contract/supplier/copy/media/main_image/item）
 ├── adb/                    知识库自身工具
-│   ├── check_vault.py      结构检查（索引/双链/M1–M4/索引一致性）
+│   ├── check_vault.py      结构检查（索引/双链/M1–M4/保质期/冲突覆盖）
 │   ├── check_doc_code.py   ★ 文档↔代码一致性检查
 │   ├── gen_tools_index.py  脚本索引生成器
 │   └── secret_scan.py      推送前凭据扫描

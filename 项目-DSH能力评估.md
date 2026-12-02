@@ -1,12 +1,12 @@
 ---
 created: 2026-11-15
-updated: 2026-11-16
+updated: 2026-12-02
 tags: [项目, DSH, 工具链, 能力边界, 第三方插件]
 type: 项目
 status: active
 execution: read_only
 verified_at: 2026-11-16
-review_by: 2027-02-15
+review_by: 2027-02-14
 ---
 
 # 项目-DSH能力评估
@@ -188,7 +188,7 @@ bash C:/Users/Administrator/.workbuddy/tools/crypto/sync-memory.sh --check
 
 ## 六、第三方插件：dsh-purge（社区版「破甲」插件）评估
 
-> 评估对象：`github.com/kingcharleslzy-ai/dsh-purge`（社区维护版，基于原作者 小杨 / YuJunZhiXue 的 dsh-purge，MIT）。本机**未安装**，本节为读源码 + 发行说明 + 对照本机实况的结论。
+> 评估对象：`github.com/kingcharleslzy-ai/dsh-purge`（社区维护版，基于原作者 小杨 / YuJunZhiXue 的 dsh-purge，MIT）。本机评估时未安装；此后已装入 desktop profile（见下方对照表）。当前装了什么以 `plugin_manager list_bundles` 现查为准，本节为读源码 + 发行说明 + 对照本机实况的结论。
 
 ### 6.1 它到底是什么
 

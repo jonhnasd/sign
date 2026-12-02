@@ -6,7 +6,7 @@ type: 操作
 status: active
 execution: read_only
 verified_at: 2026-11-14
-review_by: 2027-02-14
+review_by: 2027-03-14
 ---
 
 # 操作-用 Agent Skill 做 PPT（pptx skill）

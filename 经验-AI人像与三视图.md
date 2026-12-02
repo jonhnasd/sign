@@ -6,7 +6,7 @@ type: 经验
 status: active
 execution: read_only
 verified_at: 2026-11-14
-review_by: 2027-05-14
+review_by: 2027-05-13
 ---
 
 # 经验 · AI 人像与人物三视图

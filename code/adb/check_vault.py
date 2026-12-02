@@ -14,10 +14,13 @@
   12. 元约束【M4】状态四维：8 个必填字段 + 受控词表 + review_by 过期
   13. 元约束【M1】规则单一正文：阈值副本检测（按 规则-知识库元约束.md 登记表）
   14. 元约束【M2】规则卡四要素：登记表每行的判据/验证/失效条件/指纹非空
+  15. 保质期：verified_at + 按文档类型的复查天数；过期即红
+  16. 冲突覆盖：新旧说法不得并排；规则/索引类里旧说法必须进 <details> 或标「正文见」
 
 用法：
-  python check_vault.py            # 全查
-  python check_vault.py --fix      # 自动把漏挂的补进索引（需人工确认表格描述）
+  python check_vault.py                   # 全查
+  python check_vault.py --fix             # 自动把漏挂的补进索引（需人工确认表格描述）
+  python check_vault.py --fix-review-by   # 按类型期限改写各篇的 review_by
 """
 import io
 import os
@@ -44,6 +47,38 @@ BENIGN = [
     "127.0.0.1:52510",
     "api_key.txt",   # 密钥「文件名」（已 gitignore），不是密钥值；真值走 secret_scan.py 的 10 条规则
 ]
+
+# ---- 保质期（2026-12-02 加）----
+# 从 verified_at 起算，到期即红。按类型分：环境/索引几天就会漂；规则和坑相对稳定；
+# 身份文件不设。原先全库统一「核实日 + 92 天」，32 篇同为 11-14 核实，到来年 2 月才到期，
+# 等于没有保质期——期间入口文档的阈值、镜像、登记表都漂了没人发现。
+REVIEW_TTL_DAYS = {
+    "环境档案": 30,
+    "索引": 45, "长期记忆": 45, "用户级记忆": 45,
+    "项目": 90, "项目笔记": 90, "操作笔记": 90,
+    "操作": 120,
+    "规则": 180, "规范": 180, "经验手册": 180, "经验": 180,
+}
+# ---- 冲突覆盖（2026-12-02 加）----
+# 一行里出现这些字样 = 在讲旧说法。旧说法必须进 <details> 折叠块或带「正文见」指针，
+# 否则新旧并排，agent 会连过时的细节一起信（同一天 4 处过期数字全是这么来的）。
+VOID_MARK = re.compile(r"已作废|作废|已废止|旧口径|旧「|不再沿用|已失效|已取代|取代此前|覆盖此前|覆盖一切旧")
+HISTORY_POINTERS = ("正文见", "详见", "见 [[", "[摘要]", "[引]", "已迁出", "见《")
+# 这些类型里新旧并排直接判红；其余类型只计数
+STRICT_TYPES = {"规则", "规范", "索引", "长期记忆", "用户级记忆"}
+
+
+def fm_field(s, key):
+    """读 frontmatter 的一个字段（只看开头到第一个闭合 --- 之间）。"""
+    head = s.split("\n---", 2)[0] if s.startswith("---") else ""
+    m = re.search(r"^%s:\s*(.+)$" % re.escape(key), head, re.M)
+    return m.group(1).strip() if m else ""
+
+
+def md_root():
+    """库根 + 身份与记忆/ 的笔记（检查 15、16 的范围）。"""
+    return sorted(glob.glob(os.path.join(VAULT, "*.md")) +
+                  glob.glob(os.path.join(VAULT, "身份与记忆", "*.md")))
 
 
 def read(p, default=""):
@@ -498,6 +533,8 @@ def main():
                 name = os.path.basename(p)
                 if name == os.path.basename(canon) or name in AUTO_GEN or name == REG_DOC:
                     continue
+                if name.endswith("依据与变迁.md"):
+                    continue   # 「依据与变迁」类文档按设计原样引用旧阈值的原句，不是副本
                 for no, line in enumerate(read(p).split("\n"), 1):
                     if not any(k in line for k in toks):
                         continue
@@ -569,6 +606,105 @@ def main():
         else:
             print(f"   ✓ {uniq} 个条目全部真实存在"
                   f"（另有 {dup_by_design} 行属主力表与分类表的有意重复）")
+
+    # ---- 15 保质期 ----
+    print("\n【15】保质期（verified_at + 类型天数；过期即红，剩 ≤7 天黄）")
+    today = datetime.date.today()
+    due, mismatch, expired, soon = [], [], [], []
+    for p in md_root():
+        name = os.path.basename(p)
+        if name in AUTO_GEN:
+            continue
+        s = read(p)
+        typ, st = fm_field(s, "type"), fm_field(s, "status")
+        if st == "legacy" or typ in ("身份文件", "自动生成"):
+            continue
+        days = REVIEW_TTL_DAYS.get(typ)
+        if days is None:
+            print(f"   ⚠ {name} type={typ!r} 没有保质期设定，按不过期处理（去 REVIEW_TTL_DAYS 补一项）")
+            continue
+        base = fm_field(s, "verified_at") or fm_field(s, "updated")
+        try:
+            d0 = datetime.date.fromisoformat(base[:10])
+        except Exception:
+            expired.append(f"{name}（verified_at 不是合法日期：{base!r}）")
+            continue
+        until = d0 + datetime.timedelta(days=days)
+        left = (until - today).days
+        want = until.isoformat()
+        if fm_field(s, "review_by") != want:
+            mismatch.append((p, want))
+        if left < 0:
+            expired.append(f"{name}（已过期 {-left} 天）")
+        elif left <= 7:
+            soon.append(f"{name}（剩 {left} 天）")
+        due.append((left, name, typ))
+    for left, name, typ in sorted(due)[:6]:
+        print(f"   · 最近到期：剩 {left:>4} 天  {name}（{typ}）")
+    for x in expired:
+        print(f"   ✗ {x}")
+    for x in soon:
+        print(f"   ⚠ {x}")
+    if expired:
+        problems.append(f"保质期已过 {len(expired)} 篇（重新核实后把 verified_at 改成今天）")
+    if mismatch:
+        if "--fix-review-by" in sys.argv:
+            n = 0
+            for p, want in mismatch:
+                s = read(p)
+                s2 = re.sub(r"(?m)^review_by:.*$", "review_by: " + want, s, count=1)
+                if s2 != s:
+                    io.open(p, "w", encoding="utf-8", newline="\n").write(s2)
+                    n += 1
+            print(f"   ✓ 已按类型期限改写 {n} 篇的 review_by")
+        else:
+            print(f"   ⚠ {len(mismatch)} 篇 review_by 与类型期限不一致 → 跑 check_vault.py --fix-review-by")
+
+    # ---- 16 冲突覆盖 ----
+    print("\n【16】冲突覆盖（旧说法进 <details> 折叠块或标「正文见」；规则/索引类并排即红）")
+    strict_hits, loose, loose_by = [], 0, {}
+    for p in md_root():
+        name = os.path.basename(p)
+        if name in AUTO_GEN or name.endswith("依据与变迁.md"):
+            continue
+        s = read(p)
+        if fm_field(s, "status") == "legacy":
+            continue
+        typ = fm_field(s, "type")
+        in_code = in_details = False
+        for no, line in enumerate(s.split("\n"), 1):
+            t = line.strip()
+            if t.startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code:
+                continue
+            if "<details" in t:
+                in_details = True
+            if in_details:
+                if "</details>" in t:
+                    in_details = False
+                continue
+            if name == REG_DOC and t.startswith("|"):
+                continue   # 规则登记表是机器可读表，「取代旧口径」写在判据里是合法的
+            if VOID_MARK.search(re.sub(r"`[^`]*`", "", t)) and not any(k in t for k in HISTORY_POINTERS):
+                # 反引号里的词只算「提到」（如规则本身在讲怎么处理旧说法），不算「陈述旧说法」
+                if typ in STRICT_TYPES:
+                    strict_hits.append(f"{name}:{no}  {t[:46]}")
+                else:
+                    loose += 1
+                    loose_by[name] = loose_by.get(name, 0) + 1
+    for h in strict_hits[:14]:
+        print(f"   ✗ {h}")
+    if len(strict_hits) > 14:
+        print(f"   ✗ … 另 {len(strict_hits) - 14} 处")
+    if strict_hits:
+        problems.append(f"规则/索引类新旧说法并排 {len(strict_hits)} 处（旧说法进 <details> 或「正文见」）")
+    else:
+        print("   ✓ 规则/索引类无新旧并排")
+    top = sorted(loose_by.items(), key=lambda kv: -kv[1])[:6]
+    print(f"   ⚠ 操作/项目/经验类仍有 {loose} 行新旧并排（只计数不判红）：" +
+          "，".join(f"{k} {v}" for k, v in top))
 
     print("\n" + "=" * 62)
     if problems:

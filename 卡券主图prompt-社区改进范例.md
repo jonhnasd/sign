@@ -6,7 +6,7 @@ type: 操作
 status: active
 execution: read_only
 verified_at: 2026-11-14
-review_by: 2027-02-14
+review_by: 2027-03-14
 ---
 
 # 卡券主图 prompt — 社区改进范例（实测出图）

@@ -6,7 +6,7 @@ type: 操作
 status: active
 execution: read_only
 verified_at: 2026-11-14
-review_by: 2027-02-14
+review_by: 2027-03-14
 ---
 # 上 SKU 库：商品 ID · 货源 · SKU 编号
 

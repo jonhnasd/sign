@@ -7,7 +7,7 @@ owner: 秋雨
 status: active
 execution: read_only
 verified_at: 2026-11-30
-review_by: 2027-05-30
+review_by: 2027-02-28
 ---
 
 # 项目：ESP32-S3 绝对坐标 HID 触摸固件（WiFi 收指令 + USB 控手机）

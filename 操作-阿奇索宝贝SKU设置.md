@@ -6,7 +6,7 @@ type: 操作
 status: active
 execution: write_verified
 verified_at: 2026-11-14
-review_by: 2027-02-14
+review_by: 2027-03-14
 ---
 # 操作 · 阿奇索宝贝 SKU 规格与价格
 

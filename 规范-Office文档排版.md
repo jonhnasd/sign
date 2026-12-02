@@ -6,7 +6,7 @@ type: 规范
 status: active
 execution: write_verified
 verified_at: 2026-12-01
-review_by: 2027-03-01
+review_by: 2027-05-30
 ---
 
 # 规范-Office 文档排版（Excel / Word / PPT）
