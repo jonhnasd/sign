@@ -13,7 +13,7 @@
 四条规则的实现位置：
   R1 直充/卡密不得混装  → kind_uniform_violations() / verify_live()  ④+
   R2 永远不上代充        → is_daichong() / screen_products()
-  R3 三家比价取最低      → compare_sources()
+  R3 志远优先（2026-11-25 用户改口径，原「三家比价取最低」）→ compare_sources() / pick_by_policy()
   R4 有余额门槛的不上    → balance_blocked()
 
 ⚠️ 已核实的接口事实（2026-11-15 实测）：
@@ -36,12 +36,11 @@ DAICHONG_WORDS = ("代充", "代下单", "代购", "人工充值", "代客充值
 # R4：货源要求「账户余额 ≥ 该值」时不上（沿用 2026-11-03 收紧后的 500）。
 BALANCE_BLOCK = 500.0
 
-# R3：默认比价的站点（阿奇索供货商账号 ID）。
+# R3：默认比价的站点（阿奇索供货商账号 ID，唯一权威源 = alds_dict.SUPPLIERS）。
 # 志远 95425 / 商战 96810 / 思券 99569
-DEFAULT_ACCTS = (95425, 96810, 99569)
+DEFAULT_ACCTS = (D.ACCT_ZY, D.ACCT_SZ, D.ACCT_SQ)
 
-ACCT_NAME = {95425: "志远", 96810: "商战", 99569: "思券",
-             95105: "星芒", 95131: "省省", 95329: "追梦", 93310: "千城"}
+ACCT_NAME = D.ACCT_NAME
 
 # 类型枚举（与 onepipe_guard.preflight 同口径）
 PT_RECHARGE = 1   # 官方直充
@@ -233,11 +232,41 @@ def kind_uniform_violations(types):
     return True, "纯净：%s" % {1: "直充", 2: "卡密"}.get(list(ts)[0], str(list(ts)[0]))
 
 
-# ---------------------------------------------------------------- R3 比价
+# ---------------------------------------------------------------- R3 志远优先
+
+# R3（2026-11-25 用户定，覆盖 11-15 的「三家比价取最低」）：
+#   「三家货源比，一般是志远最便宜，志远没有的货源就是商战和思券了，
+#     商战和思券只负责补充稀缺货源，不负责比价」
+#   → 志远有就用志远；商战 / 思券只补志远没有的档；两者之间也不比价，先用先到。
+PICK_ORDER = (D.ACCT_ZY, D.ACCT_SZ, D.ACCT_SQ)   # 志远 → 商战 → 思券
+
+
+def pick_by_policy(usable):
+    """R3：从**已过全部否决闸**的候选里挑一个货源（唯一挑源入口）。
+
+    usable 里的候选必须已经过 档位 / 代充 / 类型 / 产品线 / 余额 / 异常低价 六道闸；
+    本函数只回答「该选哪一家」：
+      · 按 PICK_ORDER 找到第一个有候选的站点；
+      · 同一站点内有多个候选时取该站最低价（站内比价，不做跨站比价）；
+      · 候选里的站点都不在 PICK_ORDER 里（如用户显式指定的其它账号）→ 取第一个。
+
+    🔴 为什么不保留「全场最低价」开关：换个入口就能绕过的规则等于没有规则
+       （同一教训见 R4 的异常价闸）。旧口径已作废，不提供开关。
+    """
+    if not usable:
+        return None
+    for acct in PICK_ORDER:
+        same = [c for c in usable if int(c.get("acct") or 0) == int(acct)]
+        if same:
+            return min(same, key=lambda c: float(c["cost"]))
+    return usable[0]
+
+
+# ---------------------------------------------------------------- R3 逐档选源
 
 def compare_sources(tiers, accts=None, allow_daichong=False, balance_threshold=None,
                     strict_tier=True, ref_title=""):
-    """R3+R2+R4：多站点逐档比价，取最低价。
+    """R3+R2+R4：多站点逐档选源（志远优先，2026-11-25 用户改口径）。
 
     tiers: [(档位值, 关键词)] 或 [(档位值, 关键词, 类型)]
            档位值经 tier_canon 归一后与货源 tier_val 比较
@@ -252,7 +281,7 @@ def compare_sources(tiers, accts=None, allow_daichong=False, balance_threshold=N
       ③ 类型不同装 → 剔除（R1，直充找直充、卡密找卡密）
       ④ 产品线不同 → 剔除（超级/升级/共享/儿童等修饰词不同）
       ⑤ 余额门槛 → 剔除（R4）
-      ⑥ 剩下里取 cost 最低（R3）
+      ⑥ 志远优先挑源（R3，2026-11-25 改；原为全场最低价，见 pick_by_policy）
 
     返回每档的 (档位, 选中记录 | None, 全部候选明细)
     """
@@ -322,7 +351,7 @@ def compare_sources(tiers, accts=None, allow_daichong=False, balance_threshold=N
         usable, outliers = flag_price_outliers(usable)
         for c, why in outliers:
             c["blocked"] = why
-        best = min(usable, key=lambda c: float(c["cost"])) if usable else None
+        best = pick_by_policy(usable)
         out.append((val, best, cands))
     return out
 
@@ -395,7 +424,7 @@ def find_alternate_source(tier_val, kw, bad_acct, ref_title="", want_kind=None,
     usable, outliers = flag_price_outliers(usable)
     for c, why in outliers:
         c["skip"] = why
-    best = min(usable, key=lambda c: float(c["cost"])) if usable else None
+    best = pick_by_policy(usable)   # R3：与 compare_sources 同一套挑源口径，换源不得另比价
     return best, cands
 
 

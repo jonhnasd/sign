@@ -9,7 +9,7 @@
   C. 主图允许文字  product_name + 档位 + 填写项 → 白名单；白名单外一律不许上图
   D. 图上禁词      参数名 / 到账时效 / 官方背书 / 价格 四类不得上图
   E. 留证一致性    manifest 记录的 account_label 必须等于现在解析出的 buyer_field
-  F. 定价契约      成本 → 售价；成本>20 剔除；售价<成本中止；手写价原样保留（照抄闲鱼价）
+  F. 定价契约      成本 → 售价；成本>SKU_COST_MAX 剔除；售价<成本中止；手写价原样保留（照抄闲鱼价）
   G. 参考图来源    显式参考图优先；否则严格按 source+pno；缺图/跨来源/跨 pno 失败
 
 用法：
@@ -136,13 +136,15 @@ def run_invariants(D, R):
             '（实际 %r）' % (plan[0]['price'] if plan else None))
         _ok(plan and plan[0]['price'] >= cost, '定价 成本%.2f 不亏本' % cost)
 
-    # F2 成本闸：>20 剔除，=20 保留（resolve_skus 会打印被剔除的档，属于正常输出，吞掉避免误读）
-    spec = {'property': '档位', 'skus': [{'val': 'A', 'pno': '1', 'cost': 20.00},
-                                        {'val': 'B', 'pno': '2', 'cost': 20.01}]}
+    # F2 成本闸：>SKU_COST_MAX 剔除，=SKU_COST_MAX 保留（resolve_skus 会打印被剔除的档，属于正常输出，吞掉避免误读）
+    # 🔴 2026-12-02：阈值跟着代码常量走，不再写死。原写死 20.00/20.01，用户 11-25 把上限放宽到 50 后本项连红了一周无人察觉。
+    cap = float(D.SKU_COST_MAX)
+    spec = {'property': '档位', 'skus': [{'val': 'A', 'pno': '1', 'cost': cap},
+                                        {'val': 'B', 'pno': '2', 'cost': cap + 0.01}]}
     import contextlib
     with contextlib.redirect_stdout(io.StringIO()):
         plan = D.resolve_skus(spec, 95425, 0.066, 'kaomi')
-    _eq([p['val'] for p in plan], ['A'], '成本闸 20.00 留 / 20.01 剔')
+    _eq([p['val'] for p in plan], ['A'], '成本闸 %.2f 留 / %.2f 剔' % (cap, cap + 0.01))
 
     # F3 亏本硬闸：手写价 < 成本 → 中止
     spec = {'property': '档位', 'skus': [{'val': 'A', 'pno': '1', 'cost': 10, 'price': 9.99}]}

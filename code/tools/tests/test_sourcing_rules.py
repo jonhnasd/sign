@@ -4,7 +4,7 @@
 锁死 2026-11-15 用户定的四条铁律：
   R1 直充/卡密不得混装
   R2 永远不上代充
-  R3 三家比价取最低（且档位/产品线/异常价必须先否决）
+  R3 志远优先（2026-11-25 用户改口径；原「三家比价取最低」作废，否决闸照旧）
   R4 有账户余额门槛的不上
 
 为什么每个用例都配「反向验证」：只测「该拦的拦住了」会漏掉「全都拦」的退化实现。
@@ -97,6 +97,44 @@ ck("样本<3 不判异常", len(dropped2), 0)
 print("\n=== 组合优先级：档位 > 代充 > 类型 > 产品线 > 余额 > 低价 ===")
 # 用假数据验证「更便宜但违规」的候选一定不会胜出
 # 这里只验证判定函数链，不联网
+
+print("\n=== R3 志远优先（2026-11-25 用户改口径，取代「三家比价取最低」）===")
+ZY, SZ, SQ = S.PICK_ORDER[0], S.PICK_ORDER[1], S.PICK_ORDER[2]
+ck("顺位 = 志远 → 商战 → 思券", (int(ZY), int(SZ), int(SQ)), (95425, 96810, 99569))
+ck("志远有货 → 选志远，即使商战更便宜",
+   S.pick_by_policy([{"acct": SZ, "cost": 8.5, "pno": "sz"}, {"acct": ZY, "cost": 9.0, "pno": "zy"}])["pno"], "zy")
+ck("志远没有 → 选商战，即使思券更便宜（商战与思券不比价）",
+   S.pick_by_policy([{"acct": SQ, "cost": 8.0, "pno": "sq"}, {"acct": SZ, "cost": 8.5, "pno": "sz"}])["pno"], "sz")
+ck("只有思券 → 选思券",
+   S.pick_by_policy([{"acct": SQ, "cost": 8.0, "pno": "sq"}])["pno"], "sq")
+ck("志远内多候选 → 取志远内较低者（站内比价）",
+   S.pick_by_policy([{"acct": ZY, "cost": 9.0, "pno": "zy2"}, {"acct": ZY, "cost": 8.8, "pno": "zy1"}])["pno"], "zy1")
+ck("账号是字符串也能按顺位匹配",
+   S.pick_by_policy([{"acct": str(ZY), "cost": 9.0, "pno": "zy"}, {"acct": SQ, "cost": 8.0, "pno": "sq"}])["pno"], "zy")
+# 反向：无候选 → None（不硬凑）
+ck("无候选 → None", S.pick_by_policy([]), None)
+
+print("\n=== 接线：compare_sources / find_alternate_source 必须走志远优先（假数据，不联网）===")
+# 只测 pick_by_policy 不够：有人把两处调用改回 min(cost) 时，这里必须红。
+_CATALOG = {
+    int(ZY): [{"productNo": 101, "productTitle": "测试会员 月卡", "productType": 1}],
+    int(SZ): [{"productNo": 201, "productTitle": "测试会员 月卡", "productType": 1}],
+    int(SQ): [{"productNo": 301, "productTitle": "测试会员 月卡", "productType": 1}],
+}
+_COST = {101: 9.0, 201: 8.5, 301: 8.0}
+_orig = (S.A.get_supplier_products, S.D.detail, S.D.cost)
+S.A.get_supplier_products = lambda acct, kw: _CATALOG.get(int(acct), [])
+S.D.detail = lambda pno, acct: {}
+S.D.cost = lambda pno, acct: _COST[int(pno)]
+try:
+    rep = S.compare_sources([("月卡", "测试会员")])
+    ck("compare_sources 选中志远(¥9.0) 而非更便宜的商战/思券", rep[0][1]["pno"], "101")
+    ck("更便宜的商战/思券仍在候选明细里（只是不选）",
+       sorted(str(c["pno"]) for c in rep[0][2]), ["101", "201", "301"])
+    best2, _c2 = S.find_alternate_source("月卡", "测试会员", bad_acct=ZY, ref_title="测试会员 月卡")
+    ck("换源（志远被挡）→ 选商战(¥8.5) 而非更便宜的思券(¥8.0)", best2["pno"], "201")
+finally:
+    S.A.get_supplier_products, S.D.detail, S.D.cost = _orig
 
 print()
 if FAIL:
